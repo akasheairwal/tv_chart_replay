@@ -14,6 +14,8 @@ export interface SlTpHitItem {
   originalPrice: number;
   lineY: number;
   badgeBounds: { x: number; y: number; w: number; h: number };
+  tagBounds?: { x: number; y: number; w: number; h: number };
+  hasLine?: boolean;
 }
 
 export interface ActiveSlTpDrag {
@@ -61,6 +63,16 @@ export class PositionOverlay {
     return this.activeDrag;
   }
 
+  private static isInBounds(px: number, py: number, b?: { x: number; y: number; w: number; h: number }): boolean {
+    return Boolean(b && px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h);
+  }
+
+  private static formatSymbolPrice(price: number, symbol: string, pipSize: number): string {
+    const isJpy = (symbol || '').toUpperCase().includes('JPY');
+    const isTwoDec = pipSize >= 1.0 || (pipSize >= 0.01 && !isJpy);
+    return price.toFixed(isTwoDec ? 2 : isJpy ? 3 : 5);
+  }
+
   /**
    * Check if coordinates hit any close button, position card, or SL/TP line/badge.
    */
@@ -76,11 +88,10 @@ export class PositionOverlay {
       }
     }
     for (const hit of this.sltpHits) {
-      if (Math.abs(py - hit.lineY) <= 8) {
+      if (hit.hasLine !== false && Math.abs(py - hit.lineY) <= 8) {
         return true;
       }
-      const b = hit.badgeBounds;
-      if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) {
+      if (PositionOverlay.isInBounds(px, py, hit.badgeBounds) || PositionOverlay.isInBounds(px, py, hit.tagBounds)) {
         return true;
       }
     }
@@ -90,7 +101,7 @@ export class PositionOverlay {
   /**
    * Check if mouse down hits close button OR starts dragging an SL/TP line.
    */
-  handlePointerDown(px: number, py: number, rc?: RenderContext): boolean {
+  handlePointerDown(px: number, py: number, _rc?: RenderContext): boolean {
     // 1. Close button hit test
     for (const btn of this.closeBtnHits) {
       if (px >= btn.x && px <= btn.x + btn.w && py >= btn.y && py <= btn.y + btn.h) {
@@ -101,25 +112,20 @@ export class PositionOverlay {
       }
     }
 
-    // 2. SL / TP line hit test for dragging
+    // 2. SL / TP line, badge, or right price-tag hit test for dragging
     for (const hit of this.sltpHits) {
-      const isLineHit = Math.abs(py - hit.lineY) <= 8;
-      const b = hit.badgeBounds;
-      const isBadgeHit = px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h;
+      const isLineHit = hit.hasLine !== false && Math.abs(py - hit.lineY) <= 8;
+      const isBadgeHit = PositionOverlay.isInBounds(px, py, hit.badgeBounds);
+      const isTagHit = PositionOverlay.isInBounds(px, py, hit.tagBounds);
 
-      if (isLineHit || isBadgeHit) {
-        let curPrice = hit.originalPrice;
-        if (rc) {
-          const pt = rc.pixelToChart(px, py);
-          if (pt && pt.price > 0) curPrice = pt.price;
-        }
-
+      if (isLineHit || isBadgeHit || isTagHit) {
+        const refPrice = hit.originalPrice > 0 ? hit.originalPrice : hit.position.entry_price;
         this.activeDrag = {
           position: hit.position,
           type: hit.type,
           originalPrice: hit.originalPrice,
-          currentPrice: curPrice,
-          currentY: hit.lineY,
+          currentPrice: refPrice,
+          currentY: hit.hasLine === false ? py : hit.lineY,
         };
         return true;
       }
@@ -143,12 +149,12 @@ export class PositionOverlay {
       return { isDragging: true, cursor: 'ns-resize' };
     }
 
-    // Check hover state over SL / TP lines
+    // Check hover state over SL / TP lines, badges, or right tags
     for (const hit of this.sltpHits) {
-      const isLineHit = Math.abs(py - hit.lineY) <= 8;
-      const b = hit.badgeBounds;
-      const isBadgeHit = px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h;
-      if (isLineHit || isBadgeHit) {
+      const isLineHit = hit.hasLine !== false && Math.abs(py - hit.lineY) <= 8;
+      const isBadgeHit = PositionOverlay.isInBounds(px, py, hit.badgeBounds);
+      const isTagHit = PositionOverlay.isInBounds(px, py, hit.tagBounds);
+      if (isLineHit || isBadgeHit || isTagHit) {
         return { isDragging: false, cursor: 'ns-resize' };
       }
     }
@@ -165,7 +171,8 @@ export class PositionOverlay {
     const drag = this.activeDrag;
     this.activeDrag = null;
 
-    if (drag.currentPrice > 0 && Math.abs(drag.currentPrice - drag.originalPrice) > 0.000001) {
+    const refPrice = drag.originalPrice > 0 ? drag.originalPrice : drag.position.entry_price;
+    if (drag.currentPrice > 0 && Math.abs(drag.currentPrice - refPrice) > 0.000001) {
       return {
         position: drag.position,
         type: drag.type,
@@ -330,7 +337,11 @@ export class PositionOverlay {
 
       ctx.fillStyle = '#9aa0a6';
       ctx.font = '11px sans-serif';
-      ctx.fillText(`@ ${pos.entry_price.toFixed(4)}`, badgeX + 130, badgeY + 18);
+      ctx.fillText(
+        `@ ${PositionOverlay.formatSymbolPrice(pos.entry_price, pos.symbol, pipSize)}`,
+        badgeX + 130,
+        badgeY + 18,
+      );
 
       const pnlSign = unrealizedPnl >= 0 ? '+' : '';
       const pipsSign = pipsVal >= 0 ? '+' : '';
@@ -385,8 +396,67 @@ export class PositionOverlay {
       ctx.fillStyle = '#ffffff';
       ctx.fillText(entryTagText, entryTagX + 6, entryTagY + 14);
 
+      // Quick draggable TP / SL creation pills next to the position badge when unset
+      const hasTp = pos.take_profit !== undefined && pos.take_profit !== null && pos.take_profit > 0;
+      const hasSl = pos.stop_loss !== undefined && pos.stop_loss !== null && pos.stop_loss > 0;
+      let pillX = badgeX + badgeW + 6;
+      const pillY = badgeY + 4;
+      const pillH = 20;
+      const pillW = 36;
+
+      if (!hasTp && pillX + pillW < entryTagX - 4) {
+        ctx.fillStyle = 'rgba(19, 23, 34, 0.94)';
+        ctx.strokeStyle = '#089981';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        if (typeof (ctx as any).roundRect === 'function') {
+          (ctx as any).roundRect(pillX, pillY, pillW, pillH, 4);
+        } else {
+          ctx.rect(pillX, pillY, pillW, pillH);
+        }
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#089981';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.fillText('+ TP', pillX + 7, pillY + 14);
+        this.sltpHits.push({
+          position: pos,
+          type: 'TP',
+          originalPrice: 0,
+          lineY: entryY,
+          badgeBounds: { x: pillX, y: pillY, w: pillW, h: pillH },
+          hasLine: false,
+        });
+        pillX += pillW + 4;
+      }
+
+      if (!hasSl && pillX + pillW < entryTagX - 4) {
+        ctx.fillStyle = 'rgba(19, 23, 34, 0.94)';
+        ctx.strokeStyle = '#f23645';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        if (typeof (ctx as any).roundRect === 'function') {
+          (ctx as any).roundRect(pillX, pillY, pillW, pillH, 4);
+        } else {
+          ctx.rect(pillX, pillY, pillW, pillH);
+        }
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#f23645';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.fillText('+ SL', pillX + 7, pillY + 14);
+        this.sltpHits.push({
+          position: pos,
+          type: 'SL',
+          originalPrice: 0,
+          lineY: entryY,
+          badgeBounds: { x: pillX, y: pillY, w: pillW, h: pillH },
+          hasLine: false,
+        });
+      }
+
       // 6. Stop Loss (SL) Line & Badge (with Drag Handle Hit Box)
-      if (pos.stop_loss !== undefined && pos.stop_loss !== null && pos.stop_loss > 0) {
+      if (hasSl && pos.stop_loss) {
         const slY = priceToY(pos.stop_loss);
         if (slY !== null) {
           ctx.strokeStyle = '#f23645';
@@ -401,19 +471,12 @@ export class PositionOverlay {
           const slDelta = (pos.stop_loss - pos.entry_price) * (isLong ? 1 : -1);
           const slPips = (slDelta / pipSize).toFixed(1);
           const slRisk = (slDelta * pos.quantity * multiplier).toFixed(2);
+          const slStr = PositionOverlay.formatSymbolPrice(pos.stop_loss, pos.symbol, pipSize);
 
-          const slBadgeW = 210;
+          const slBadgeW = 215;
           const slBadgeX = 20;
           const slBadgeY = Math.max(5, Math.min(slY - 11, h - 25));
-
           const badgeBounds = { x: slBadgeX, y: slBadgeY, w: slBadgeW, h: 22 };
-          this.sltpHits.push({
-            position: pos,
-            type: 'SL',
-            originalPrice: pos.stop_loss,
-            lineY: slY,
-            badgeBounds,
-          });
 
           ctx.fillStyle = 'rgba(19, 23, 34, 0.94)';
           ctx.strokeStyle = '#f23645';
@@ -430,16 +493,27 @@ export class PositionOverlay {
           ctx.fillStyle = '#f23645';
           ctx.font = 'bold 10px sans-serif';
           ctx.fillText(
-            `SL: ${pos.stop_loss.toFixed(4)} (${slPips}p | $${slRisk}) · ${pos.quantity.toFixed(2)}L`,
+            `SL: ${slStr} (${slPips}p | $${slRisk}) · ${pos.quantity.toFixed(2)}L`,
             slBadgeX + 6,
             slBadgeY + 15,
           );
 
-          const slTagText = `SL ${pos.stop_loss.toFixed(4)}`;
+          const slTagText = `SL ${slStr}`;
           ctx.font = 'bold 10px monospace';
           const slTagW = ctx.measureText(slTagText).width + 12;
           const slTagX = rightBoundary - slTagW - 4;
           const slTagY = Math.max(4, Math.min(slY - 9, h - 22));
+          const tagBounds = { x: slTagX, y: slTagY, w: slTagW, h: 18 };
+
+          this.sltpHits.push({
+            position: pos,
+            type: 'SL',
+            originalPrice: pos.stop_loss,
+            lineY: slY,
+            badgeBounds,
+            tagBounds,
+            hasLine: true,
+          });
 
           ctx.fillStyle = '#f23645';
           ctx.beginPath();
@@ -455,7 +529,7 @@ export class PositionOverlay {
       }
 
       // 7. Take Profit (TP) Line & Badge (with Drag Handle Hit Box)
-      if (pos.take_profit !== undefined && pos.take_profit !== null && pos.take_profit > 0) {
+      if (hasTp && pos.take_profit) {
         const tpY = priceToY(pos.take_profit);
         if (tpY !== null) {
           ctx.strokeStyle = '#089981';
@@ -470,19 +544,12 @@ export class PositionOverlay {
           const tpDelta = (pos.take_profit - pos.entry_price) * (isLong ? 1 : -1);
           const tpPips = (tpDelta / pipSize).toFixed(1);
           const tpReward = (tpDelta * pos.quantity * multiplier).toFixed(2);
+          const tpStr = PositionOverlay.formatSymbolPrice(pos.take_profit, pos.symbol, pipSize);
 
-          const tpBadgeW = 210;
+          const tpBadgeW = 215;
           const tpBadgeX = 20;
           const tpBadgeY = Math.max(5, Math.min(tpY - 11, h - 25));
-
           const badgeBounds = { x: tpBadgeX, y: tpBadgeY, w: tpBadgeW, h: 22 };
-          this.sltpHits.push({
-            position: pos,
-            type: 'TP',
-            originalPrice: pos.take_profit,
-            lineY: tpY,
-            badgeBounds,
-          });
 
           ctx.fillStyle = 'rgba(19, 23, 34, 0.94)';
           ctx.strokeStyle = '#089981';
@@ -499,16 +566,27 @@ export class PositionOverlay {
           ctx.fillStyle = '#089981';
           ctx.font = 'bold 10px sans-serif';
           ctx.fillText(
-            `TP: ${pos.take_profit.toFixed(4)} (+${tpPips}p | +$${tpReward}) · ${pos.quantity.toFixed(2)}L`,
+            `TP: ${tpStr} (+${tpPips}p | +$${tpReward}) · ${pos.quantity.toFixed(2)}L`,
             tpBadgeX + 6,
             tpBadgeY + 15,
           );
 
-          const tpTagText = `TP ${pos.take_profit.toFixed(4)}`;
+          const tpTagText = `TP ${tpStr}`;
           ctx.font = 'bold 10px monospace';
           const tpTagW = ctx.measureText(tpTagText).width + 12;
           const tpTagX = rightBoundary - tpTagW - 4;
           const tpTagY = Math.max(4, Math.min(tpY - 9, h - 22));
+          const tagBounds = { x: tpTagX, y: tpTagY, w: tpTagW, h: 18 };
+
+          this.sltpHits.push({
+            position: pos,
+            type: 'TP',
+            originalPrice: pos.take_profit,
+            lineY: tpY,
+            badgeBounds,
+            tagBounds,
+            hasLine: true,
+          });
 
           ctx.fillStyle = '#089981';
           ctx.beginPath();
@@ -537,6 +615,7 @@ export class PositionOverlay {
       const pips = (delta / pipSize).toFixed(1);
       const dollars = (delta * pos.quantity * multiplier).toFixed(2);
       const sign = delta >= 0 ? '+' : '';
+      const priceStr = PositionOverlay.formatSymbolPrice(drag.currentPrice, pos.symbol, pipSize);
 
       const dragY = drag.currentY;
 
@@ -554,7 +633,7 @@ export class PositionOverlay {
       ctx.shadowBlur = 0;
 
       // Drag preview floating card at left
-      const cardText = `NEW ${drag.type}: ${drag.currentPrice.toFixed(4)} (${sign}${pips}p | ${sign}$${dollars})`;
+      const cardText = `NEW ${drag.type}: ${priceStr} (${sign}${pips}p | ${sign}$${dollars})`;
       ctx.font = 'bold 11px sans-serif';
       const cardW = ctx.measureText(cardText).width + 20;
       const cardX = 20;

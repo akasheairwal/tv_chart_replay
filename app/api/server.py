@@ -357,6 +357,7 @@ async def dispatch_command(command: str, request: Request):
         "getTradeJournal",
         "getOpenPositions",
         "getPendingOrders",
+        "modifyPosition",
         "resetAccount",
         "addAccountBalance",
         "forceLiquidate",

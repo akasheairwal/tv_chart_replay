@@ -5,7 +5,6 @@ import {
   calculateParallelChannel,
   calculatePitchfork,
   calculatePositionHandleCoords,
-  calculatePositionMetrics,
   constrainCircle,
   constrainPointAngle,
   constrainSquare,
@@ -23,6 +22,7 @@ import {
   isPointInPolygon,
   isPointInRect,
 } from './drawing-math';
+import { calculatePositionMetricsFromStyle } from './position-calculator';
 import {
   handleDrawingKeyboardShortcut,
   type IDrawingShortcutTarget,
@@ -152,6 +152,8 @@ export class DrawingEngine implements IDrawingShortcutTarget {
   private dataVersion = 0;
   public onOpenDrawingSettings?: (drawing: DrawingDefinition) => void;
 
+  private windowDragListenersAttached = false;
+
   /** Bound listeners kept for clean teardown in destroy(). */
   private onContainerPointerDown = (e: PointerEvent): void => this.handleContainerPointerDown(e);
   private onContainerPointerMove = (e: PointerEvent): void => this.handleContainerPointerMove(e);
@@ -159,6 +161,47 @@ export class DrawingEngine implements IDrawingShortcutTarget {
   private onContainerPointerCancel = (): void => this.cancelInteraction();
   private onContainerPointerLeave = (): void => this.onPointerLeave();
   private onContainerPointerEnter = (e: PointerEvent): void => this.onPointerEnter(e);
+  private onWindowPointerMove = (e: PointerEvent): void => {
+    if (
+      this.positionOverlay.getActiveDrag() !== null ||
+      this.interactionState === 'DRAWING' ||
+      this.interactionState === 'MOVING' ||
+      this.interactionState === 'EDITING_HANDLE'
+    ) {
+      this.handleContainerPointerMove(e);
+    }
+  };
+  private onWindowPointerUp = (e: PointerEvent): void => {
+    this.detachWindowDragListeners();
+    if (
+      this.positionOverlay.getActiveDrag() !== null ||
+      this.interactionState === 'DRAWING' ||
+      this.interactionState === 'MOVING' ||
+      this.interactionState === 'EDITING_HANDLE'
+    ) {
+      this.onPointerUp(e);
+    }
+  };
+  private onWindowPointerCancel = (): void => {
+    this.detachWindowDragListeners();
+    this.cancelInteraction();
+  };
+
+  private attachWindowDragListeners(): void {
+    if (this.windowDragListenersAttached || typeof window === 'undefined') return;
+    window.addEventListener('pointermove', this.onWindowPointerMove);
+    window.addEventListener('pointerup', this.onWindowPointerUp);
+    window.addEventListener('pointercancel', this.onWindowPointerCancel);
+    this.windowDragListenersAttached = true;
+  }
+
+  private detachWindowDragListeners(): void {
+    if (!this.windowDragListenersAttached || typeof window === 'undefined') return;
+    window.removeEventListener('pointermove', this.onWindowPointerMove);
+    window.removeEventListener('pointerup', this.onWindowPointerUp);
+    window.removeEventListener('pointercancel', this.onWindowPointerCancel);
+    this.windowDragListenersAttached = false;
+  }
   private onContainerDblClick = (e: MouseEvent): void => this.handleDblClick(e);
   private onContainerMouseDown = (e: MouseEvent): void => this.handleContainerMouseDown(e);
   private onContainerMouseMove = (e: MouseEvent): void => this.handleContainerMouseMove(e);
@@ -339,6 +382,12 @@ export class DrawingEngine implements IDrawingShortcutTarget {
     if (!skipRedraw) {
       this.redraw();
     }
+  }
+
+  setSymbol(symbol: string): void {
+    this.currentSymbol = symbol;
+    this.positionOverlay.setSymbol(symbol);
+    this.redraw();
   }
 
   setContext(symbol: string, timeframe: string): void {
@@ -1230,6 +1279,22 @@ export class DrawingEngine implements IDrawingShortcutTarget {
 
   // -- Interactive Hit Testing for Pointer Routing -------------------
 
+  private getPositionHandleCursor(hIdx: number): string {
+    if (hIdx === 0) return 'move';
+    if (hIdx === 1 || hIdx === 2) return 'ns-resize';
+    if (hIdx === 3) return 'ew-resize';
+    if (hIdx === 4) return 'nwse-resize';
+    if (hIdx === 5) return 'nesw-resize';
+    return 'pointer';
+  }
+
+  private syncPositionStyleFromPoints(d: DrawingDefinition): void {
+    if (d.type !== 'long_position' && d.type !== 'short_position') return;
+    if (d.style.entryPrice !== undefined && d.points[0]) d.style.entryPrice = d.points[0].price;
+    if (d.style.targetPrice !== undefined && d.points[1]) d.style.targetPrice = d.points[1].price;
+    if (d.style.stopPrice !== undefined && d.points[2]) d.style.stopPrice = d.points[2].price;
+  }
+
   private isPointerOverInteractiveTarget(
     px: number,
     py: number,
@@ -1241,11 +1306,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
         if (hIdx >= 0) {
           let cursor = 'pointer';
           if (selected.type === 'long_position' || selected.type === 'short_position') {
-            if (hIdx === 0) cursor = 'move';
-            else if (hIdx === 1 || hIdx === 2) cursor = 'ns-resize';
-            else if (hIdx === 3) cursor = 'ew-resize';
-            else if (hIdx === 4) cursor = 'nwse-resize';
-            else if (hIdx === 5) cursor = 'nesw-resize';
+            cursor = this.getPositionHandleCursor(hIdx);
           } else if (selected.type === 'rectangle' && selected.points.length >= 2) {
             const handles8 = getRectangle8Handles(selected.points);
             const found = handles8.find((h) => h.index === hIdx);
@@ -1261,11 +1322,25 @@ export class DrawingEngine implements IDrawingShortcutTarget {
 
     const hitDrawing = this.findDrawingAt(px, py);
     if (hitDrawing) {
+      if (
+        (hitDrawing.type === 'long_position' || hitDrawing.type === 'short_position') &&
+        !hitDrawing.locked
+      ) {
+        const hIdx = this.hitTestHandles(hitDrawing, px, py);
+        if (hIdx >= 0) {
+          return { hit: true, cursor: this.getPositionHandleCursor(hIdx), isHandle: true };
+        }
+      }
       return { hit: true, cursor: 'pointer', isHandle: false };
     }
 
     if (this.positionOverlay.hitTest(px, py)) {
-      return { hit: true, cursor: 'pointer', isHandle: false };
+      const posHover = this.positionOverlay.handlePointerMove(px, py);
+      return {
+        hit: true,
+        cursor: posHover.cursor !== 'default' ? posHover.cursor : 'pointer',
+        isHandle: posHover.cursor === 'ns-resize',
+      };
     }
 
     return { hit: false, cursor: 'default', isHandle: false };
@@ -1543,6 +1618,24 @@ export class DrawingEngine implements IDrawingShortcutTarget {
     }
   }
 
+  private syncPositionPointsFromStyle(d: DrawingDefinition): void {
+    if (d.type !== 'long_position' && d.type !== 'short_position') return;
+    const metrics = calculatePositionMetricsFromStyle(
+      d.type,
+      d.points,
+      d.style,
+      undefined,
+      d.symbol || this.currentSymbol,
+    );
+    const t0 = d.points[0]?.timestamp ?? Math.floor(Date.now() / 1000);
+    if (!d.points[0]) d.points[0] = { timestamp: t0, price: metrics.entryPrice };
+    else d.points[0].price = metrics.entryPrice;
+    if (!d.points[1]) d.points[1] = { timestamp: t0, price: metrics.tpPrice };
+    else d.points[1].price = metrics.tpPrice;
+    if (!d.points[2]) d.points[2] = { timestamp: t0, price: metrics.slPrice };
+    else d.points[2].price = metrics.slPrice;
+  }
+
   /** Decide whether the engine consumes this pointerdown; when it does,
    *  the event is stopped so the chart never starts panning. */
   private handleContainerPointerDown(e: PointerEvent): void {
@@ -1562,6 +1655,10 @@ export class DrawingEngine implements IDrawingShortcutTarget {
 
     if (e.button !== 0) return;
 
+    if (this.redrawRafId !== null) {
+      this.redrawImmediate();
+    }
+
     const renderCtx: RenderContext = {
       ctx: this.ctx as CanvasRenderingContext2D,
       canvasWidth: this.canvas.width / this.dpr,
@@ -1575,6 +1672,8 @@ export class DrawingEngine implements IDrawingShortcutTarget {
     if (this.positionOverlay.handlePointerDown(rawPos.x, rawPos.y, renderCtx)) {
       if (this.positionOverlay.getActiveDrag()) {
         this.setChartScrollEnabled(false);
+        this.attachWindowDragListeners();
+        this.container.style.cursor = 'ns-resize';
         try {
           this.container.setPointerCapture(e.pointerId);
         } catch {
@@ -1591,6 +1690,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
       e.preventDefault();
       e.stopPropagation();
       this.setChartScrollEnabled(false);
+      this.attachWindowDragListeners();
       this.onToolPointerDown(e, rawPos);
       return;
     }
@@ -1600,6 +1700,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
       e.preventDefault();
       e.stopPropagation();
       this.setTool('measurement');
+      this.attachWindowDragListeners();
       this.onToolPointerDown(e, rawPos);
       return;
     }
@@ -1618,12 +1719,16 @@ export class DrawingEngine implements IDrawingShortcutTarget {
           e.preventDefault();
           e.stopPropagation();
           this.setChartScrollEnabled(false);
+          this.attachWindowDragListeners();
+          this.syncPositionPointsFromStyle(selected);
           this.interactionState = 'EDITING_HANDLE';
           this.activeHandleIndex = handleIdx;
           this.pointerDownPos = rawPos;
           this.pointerDragDist = 0;
           this.originalPoints = selected.points.map((p) => ({ ...p }));
-          if (selected.type === 'rectangle' && selected.points.length >= 2) {
+          if (selected.type === 'long_position' || selected.type === 'short_position') {
+            this.container.style.cursor = this.getPositionHandleCursor(handleIdx);
+          } else if (selected.type === 'rectangle' && selected.points.length >= 2) {
             const handles8 = getRectangle8Handles(selected.points);
             const found = handles8.find((h) => h.index === handleIdx);
             if (found) this.container.style.cursor = found.cursor;
@@ -1639,12 +1744,14 @@ export class DrawingEngine implements IDrawingShortcutTarget {
         if (this.hitTestDrawing(selected, rawPos.x, rawPos.y)) {
           e.preventDefault();
           e.stopPropagation();
+          this.syncPositionPointsFromStyle(selected);
 
           if (modKey) {
             // Ctrl/Cmd + Drag on selected drawing -> Clone it! (TradingView shortcut)
             const cloned = this.duplicateDrawing(selected.id);
             if (cloned) {
               this.setChartScrollEnabled(false);
+              this.attachWindowDragListeners();
               this.interactionState = 'CLONING';
               this.dragStartPos = rawPos;
               this.originalPoints = cloned.points.map((p) => ({ ...p }));
@@ -1662,6 +1769,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
           }
 
           this.setChartScrollEnabled(false);
+          this.attachWindowDragListeners();
           this.interactionState = 'MOVING';
           this.dragStartPos = rawPos;
           this.originalPoints = selected.points.map((p) => ({ ...p }));
@@ -1671,6 +1779,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
           for (const id of this.selectedDrawingIds) {
             const d = this.drawings.find((item) => item.id === id);
             if (d && !d.locked) {
+              this.syncPositionPointsFromStyle(d);
               this.originalMultiPoints.set(id, d.points.map((p) => ({ ...p })));
             }
           }
@@ -1701,7 +1810,28 @@ export class DrawingEngine implements IDrawingShortcutTarget {
 
       this.selectDrawing(hit.id);
       if (!hit.locked && hit.visible !== false) {
+        this.syncPositionPointsFromStyle(hit);
+        if (hit.type === 'long_position' || hit.type === 'short_position') {
+          const handleIdx = this.hitTestHandles(hit, rawPos.x, rawPos.y);
+          if (handleIdx >= 0) {
+            this.setChartScrollEnabled(false);
+            this.attachWindowDragListeners();
+            this.interactionState = 'EDITING_HANDLE';
+            this.activeHandleIndex = handleIdx;
+            this.pointerDownPos = rawPos;
+            this.pointerDragDist = 0;
+            this.originalPoints = hit.points.map((p) => ({ ...p }));
+            this.container.style.cursor = this.getPositionHandleCursor(handleIdx);
+            try {
+              this.container.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+            return;
+          }
+        }
         this.setChartScrollEnabled(false);
+        this.attachWindowDragListeners();
         this.interactionState = 'MOVING';
         this.dragStartPos = rawPos;
         this.originalPoints = hit.points.map((p) => ({ ...p }));
@@ -1835,6 +1965,10 @@ export class DrawingEngine implements IDrawingShortcutTarget {
       return;
     }
 
+    if (!interacting && this.currentTool === 'cursor' && e.buttons > 0) {
+      this.redraw();
+    }
+
     // Coalesced sub-pixel pointer sampling for freehand tools (ADR 0001 - Domain 4B)
     if (
       this.interactionState === 'DRAWING' &&
@@ -1887,6 +2021,8 @@ export class DrawingEngine implements IDrawingShortcutTarget {
 
   /** Abort any in-flight interaction (pointer cancellation, OS gestures). */
   cancelInteraction(): void {
+    this.detachWindowDragListeners();
+    const hadPositionDrag = this.positionOverlay.handlePointerUp() !== null;
     if (this.interactionState === 'CLONING' && this.selectedDrawingId) {
       const cloneId = this.selectedDrawingId;
       this.deleteDrawing(cloneId);
@@ -1909,7 +2045,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
     if (this.currentTool === 'cursor') {
       this.setChartScrollEnabled(true);
     }
-    if (wasDrawing) {
+    if (wasDrawing || hadPositionDrag) {
       // A half-drawn ghost must not silently survive as a stale preview.
       this.redraw();
     }
@@ -1924,6 +2060,22 @@ export class DrawingEngine implements IDrawingShortcutTarget {
 
     const rawPos = rawPosIn ?? this.getCanvasPos(e);
     this.lastPointerPos = rawPos;
+
+    if (this.positionOverlay.getActiveDrag() !== null) {
+      const renderCtx: RenderContext = {
+        ctx: this.ctx as CanvasRenderingContext2D,
+        canvasWidth: this.canvas.width / this.dpr,
+        canvasHeight: this.canvas.height / this.dpr,
+        chartToPixel: (pt) => this.chartToPixel(pt),
+        pixelToChart: (x, y) => this.pixelToChart(x, y),
+        candles: this.candleData,
+      };
+      const posMoveState = this.positionOverlay.handlePointerMove(rawPos.x, rawPos.y, renderCtx);
+      this.container.style.cursor = posMoveState.cursor;
+      this.redraw();
+      return;
+    }
+
     let pos = this.getEffectivePointerPos(rawPos, e.shiftKey, modKey);
 
     if (
@@ -2014,12 +2166,14 @@ export class DrawingEngine implements IDrawingShortcutTarget {
             timestamp: p.timestamp + dTime,
             price: p.price + dPrice,
           }));
+          this.syncPositionStyleFromPoints(d);
         }
       } else {
         selected.points = this.originalPoints.map((p) => ({
           timestamp: p.timestamp + dTime,
           price: p.price + dPrice,
         }));
+        this.syncPositionStyleFromPoints(selected);
       }
 
       this.redraw();
@@ -2102,6 +2256,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
             chartPos.timestamp,
           );
         }
+        this.syncPositionStyleFromPoints(selected);
       } else {
         const basePoints = this.originalPoints.length > 0 ? this.originalPoints : selected.points;
         const solved = solveToolHandleConstraint(
@@ -2136,6 +2291,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
   }
 
   private onPointerUp(e: PointerEvent): void {
+    this.detachWindowDragListeners();
     const wasInteracting =
       this.interactionState === 'DRAWING' ||
       this.interactionState === 'MOVING' ||
@@ -2153,6 +2309,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
       // ignore
     }
 
+    const hadPositionDrag = this.positionOverlay.getActiveDrag() !== null;
     const modifyReq = this.positionOverlay.handlePointerUp();
     if (modifyReq) {
       this.redraw();
@@ -2161,8 +2318,14 @@ export class DrawingEngine implements IDrawingShortcutTarget {
       }
       if (this.currentTool === 'cursor') {
         this.setChartScrollEnabled(true);
+        const pos = this.getCanvasPos(e);
+        const target = this.isPointerOverInteractiveTarget(pos.x, pos.y);
+        this.container.style.cursor = target.cursor;
       }
       return;
+    }
+    if (hadPositionDrag) {
+      this.redraw();
     }
 
     // Complete freehand stroke on pointer up
@@ -2373,15 +2536,24 @@ export class DrawingEngine implements IDrawingShortcutTarget {
     }
 
     if (d.type === 'long_position' || d.type === 'short_position') {
-      const entryP = p1;
-      const endTimestamp =
-        d.points[3]?.timestamp ?? (d.points[0].timestamp + 3600 * 20);
-      const endPix = this.chartToPixel({ timestamp: endTimestamp, price: d.points[0].price });
+      const metrics = calculatePositionMetricsFromStyle(
+        d.type,
+        d.points,
+        d.style,
+        undefined,
+        d.symbol || this.currentSymbol,
+      );
+      const entryP =
+        this.chartToPixel({ timestamp: d.points[0].timestamp, price: metrics.entryPrice }) ?? p1;
+      const endPix = this.chartToPixel({
+        timestamp: metrics.endTimestamp,
+        price: metrics.entryPrice,
+      });
       const leftX = entryP.x;
       const rightX = Math.max(leftX + 5, endPix?.x ?? (leftX + 30));
 
-      const tpP = d.points[1] ? this.chartToPixel(d.points[1]) : null;
-      const slP = d.points[2] ? this.chartToPixel(d.points[2]) : null;
+      const tpP = this.chartToPixel({ timestamp: d.points[0].timestamp, price: metrics.tpPrice });
+      const slP = this.chartToPixel({ timestamp: d.points[0].timestamp, price: metrics.slPrice });
       const tpY = tpP?.y ?? entryP.y - 60;
       const slY = slP?.y ?? entryP.y + 30;
 
@@ -2598,10 +2770,18 @@ export class DrawingEngine implements IDrawingShortcutTarget {
 
   private hitTestHandles(d: DrawingDefinition, px: number, py: number): number {
     if (d.type === 'long_position' || d.type === 'short_position') {
-      const p1 = this.chartToPixel(d.points[0]);
+      const metrics = calculatePositionMetricsFromStyle(
+        d.type,
+        d.points,
+        d.style,
+        undefined,
+        d.symbol || this.currentSymbol,
+      );
+      const p1 =
+        this.chartToPixel({ timestamp: d.points[0].timestamp, price: metrics.entryPrice }) ??
+        this.chartToPixel(d.points[0]);
       if (!p1) return -1;
 
-      const metrics = calculatePositionMetrics(d.type, d.points, d.style);
       const { leftX, rightX, midX, tpY, slY } = calculatePositionHandleCoords(
         p1,
         metrics,
@@ -2621,6 +2801,13 @@ export class DrawingEngine implements IDrawingShortcutTarget {
       if (distanceToPoint(px, py, rightX, tpY) <= 10) return 4;
       // Handle 5: Bottom Right Corner
       if (distanceToPoint(px, py, rightX, slY) <= 10) return 5;
+
+      // Full horizontal TP, SL, and Entry price lines across box width
+      if (px >= leftX - 4 && px <= rightX + 4) {
+        if (Math.abs(py - tpY) <= 6) return 1;
+        if (Math.abs(py - slY) <= 6) return 2;
+        if (Math.abs(py - p1.y) <= 6) return 0;
+      }
 
       return -1;
     }
@@ -2764,6 +2951,7 @@ export class DrawingEngine implements IDrawingShortcutTarget {
   }
 
   destroy(): void {
+    this.detachWindowDragListeners();
     if (this.redrawRafId !== null) {
       cancelAnimationFrame(this.redrawRafId);
       this.redrawRafId = null;

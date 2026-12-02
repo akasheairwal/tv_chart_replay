@@ -391,6 +391,8 @@ class OrderEngine:
         position_id: str,
         stop_loss: float | None = None,
         take_profit: float | None = None,
+        *,
+        is_absolute: bool = False,
     ) -> dict[str, Any] | None:
         with self._lock:
             pos = self.positions.get(position_id)
@@ -402,17 +404,31 @@ class OrderEngine:
             pip_size = get_pip_size(pos.symbol, exec_price)
 
             if stop_loss is not None:
-                pos.stop_loss = _resolve_target_price(stop_loss, exec_price, pip_size, side_clean, is_take_profit=False)
+                sl_f = float(stop_loss)
+                if is_absolute:
+                    pos.stop_loss = round(sl_f, 5) if sl_f > 0 else None
+                else:
+                    pos.stop_loss = _resolve_target_price(
+                        sl_f, exec_price, pip_size, side_clean, is_take_profit=False
+                    )
 
             if take_profit is not None:
-                pos.take_profit = _resolve_target_price(take_profit, exec_price, pip_size, side_clean, is_take_profit=True)
+                tp_f = float(take_profit)
+                if is_absolute:
+                    pos.take_profit = round(tp_f, 5) if tp_f > 0 else None
+                else:
+                    pos.take_profit = _resolve_target_price(
+                        tp_f, exec_price, pip_size, side_clean, is_take_profit=True
+                    )
 
             res = pos.to_dict()
             is_demo = pos.is_demo
 
         if self.emit:
-            self.emit("trading.account", self.get_account_summary(is_demo=is_demo))
-            self.emit("trading.positions", self.get_open_positions(is_demo=is_demo))
+            acct_evt = "trading.demo_account" if is_demo else "trading.account"
+            pos_evt = "trading.demo_positions" if is_demo else "trading.positions"
+            self.emit(acct_evt, self.get_account_summary(is_demo=is_demo))
+            self.emit(pos_evt, self.get_open_positions(is_demo=is_demo))
             self.emit("trading.position_updated", res)
 
         return res

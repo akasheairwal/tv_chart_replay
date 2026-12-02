@@ -133,7 +133,7 @@ export class SlTpConfirmDialog {
     if (paramCard) paramCard.className = `sltp-param-card ${type.toLowerCase()}-card`;
     if (paramLabel) paramLabel.textContent = type === 'SL' ? 'Stop Loss (SL) Modification' : 'Take Profit (TP) Modification';
 
-    if (oldPriceEl) oldPriceEl.textContent = formatPrice(originalPrice);
+    if (oldPriceEl) oldPriceEl.textContent = originalPrice > 0 ? formatPrice(originalPrice) : 'Not set';
     if (newPriceEl) newPriceEl.textContent = formatPrice(newPrice);
 
     const oldDelta = originalPrice > 0 ? Math.abs(originalPrice - position.entry_price) : 0;

@@ -733,11 +733,18 @@ export class App {
       position_id: position.position_id,
       stop_loss: targetSl,
       take_profit: targetTp,
+      is_absolute: true,
+      is_demo: this.authState.isDemo(),
+      token: this.authState.getToken() || undefined,
     };
 
-    if (this.bridge) {
+    if (this.bridge && this.bridge.connected) {
       try {
-        await this.bridge.callJson('modifyPosition', payload);
+        const res = await this.bridge.callJson<{ ok: boolean; error?: string }>('modifyPosition', payload);
+        if (!res.ok) {
+          this.showToast(`❌ Failed to update SL/TP: ${res.error || 'Request rejected'}`);
+          return;
+        }
         await this.refreshPositions();
         this.showToast(`🎯 Position SL/TP targets updated`);
       } catch (err) {

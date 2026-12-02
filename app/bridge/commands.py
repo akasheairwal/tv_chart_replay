@@ -752,6 +752,7 @@ class BridgeCommandHandler(QObject):
                 position_id=pid,
                 stop_loss=sl_val,
                 take_profit=tp_val,
+                is_absolute=bool(data.get("is_absolute", False)),
             )
             return res or {}
 

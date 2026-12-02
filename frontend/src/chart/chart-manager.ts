@@ -102,6 +102,7 @@ export class ChartManager {
 
   setSymbol(symbol: string): void {
     this.currentSymbol = symbol;
+    this.drawingEngine?.setSymbol?.(symbol);
   }
 
   init(): void {
@@ -233,6 +234,7 @@ export class ChartManager {
     };
     this.onUserPointerUp = () => {
       this.isUserInteracting = false;
+      this.drawingEngine?.redraw();
     };
     this.onUserWheel = () => {
       this.cancelCameraAnimation();
@@ -323,6 +325,7 @@ export class ChartManager {
 
     if (symbol) {
       this.currentSymbol = symbol;
+      this.drawingEngine?.setSymbol?.(symbol);
     }
 
     if (!rows || rows.length === 0) {
