@@ -43,6 +43,8 @@ class Order:
     is_demo: bool = False
     leverage: float = 100.0
     required_margin: float = 0.0
+    liquidation_price: float | None = None
+    bankruptcy_price: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,7 +97,7 @@ def get_default_leverage(symbol: str) -> float:
         return 50.0
     if any(idx in sym for idx in INDEX_TOKENS):
         return 20.0
-    if any(tok in sym for tok in CRYPTO_TOKENS) or sym.endswith("USDT") or sym.endswith("USDC"):
+    if any(tok in sym for tok in CRYPTO_TOKENS) or sym.endswith(("USDT", "USDC")):
         return 20.0
     if len(sym) == 6 and sym[:3] in FOREX_CURRENCIES and sym[3:6] in FOREX_CURRENCIES:
         return 100.0
@@ -121,8 +123,7 @@ def get_symbol_contract_details(symbol: str, price: float = 0.0) -> tuple[float,
     # 3. Cryptocurrencies (BTC, ETH, SOL, XRP, DOGE, etc., or ending with USDT / USDC / USD)
     is_crypto = (
         any(tok in sym for tok in CRYPTO_TOKENS)
-        or sym.endswith("USDT")
-        or sym.endswith("USDC")
+        or sym.endswith(("USDT", "USDC"))
         or (sym.endswith("USD") and any(sym.startswith(tok) for tok in CRYPTO_TOKENS))
         or price > 10000.0
     )
@@ -157,6 +158,67 @@ def calculate_required_margin(
     return round(notional / eff_leverage, 2)
 
 
+def calculate_position_bankruptcy_price(
+    symbol: str,
+    side: str,
+    entry_price: float,
+    leverage: float | None = None,
+    quantity: float = 1.0,
+    account_balance: float | None = None,
+) -> float:
+    """Calculate price where equity drops to 0 (bankruptcy price, ADR 0012)."""
+    if entry_price <= 0:
+        return 0.0
+    is_long = str(side).upper() in ("LONG", "BUY")
+    contract_size, _ = get_symbol_contract_details(symbol, entry_price)
+    eff_leverage = leverage if (leverage is not None and leverage > 0) else get_default_leverage(symbol)
+
+    if account_balance is not None and quantity > 0 and contract_size > 0:
+        buffer = max(0.0, float(account_balance))
+        price_move = buffer / (quantity * contract_size)
+        raw = (entry_price - price_move) if is_long else (entry_price + price_move)
+        return round(max(0.0, raw), 5)
+
+    move_ratio = 1.0 / eff_leverage
+    raw = entry_price * (1.0 - move_ratio) if is_long else entry_price * (1.0 + move_ratio)
+    return round(max(0.0, raw), 5)
+
+
+def calculate_position_liquidation_price(
+    symbol: str,
+    side: str,
+    entry_price: float,
+    leverage: float | None = None,
+    stop_out_percent: float = 30.0,
+    quantity: float = 1.0,
+    account_balance: float | None = None,
+    required_margin: float | None = None,
+) -> float:
+    """Calculate stop-out liquidation price (isolated or cross-margin, ADR 0012)."""
+    if entry_price <= 0:
+        return 0.0
+    is_long = str(side).upper() in ("LONG", "BUY")
+    contract_size, _ = get_symbol_contract_details(symbol, entry_price)
+    eff_leverage = leverage if (leverage is not None and leverage > 0) else get_default_leverage(symbol)
+    stop_out_ratio = float(stop_out_percent) / 100.0
+
+    if account_balance is not None and quantity > 0 and contract_size > 0:
+        eff_margin = (
+            float(required_margin)
+            if (required_margin is not None and required_margin > 0)
+            else (quantity * contract_size * entry_price) / eff_leverage
+        )
+        maintenance_margin = eff_margin * stop_out_ratio
+        buffer = float(account_balance) - maintenance_margin
+        price_move = buffer / (quantity * contract_size)
+        raw = (entry_price - price_move) if is_long else (entry_price + price_move)
+        return round(max(0.0, raw), 5)
+
+    move_ratio = max(0.0, 1.0 - stop_out_ratio) / eff_leverage
+    raw = entry_price * (1.0 - move_ratio) if is_long else entry_price * (1.0 + move_ratio)
+    return round(max(0.0, raw), 5)
+
+
 def get_pip_size(symbol: str, price: float = 0.0) -> float:
     _, pip_size = get_symbol_contract_details(symbol, price)
     return pip_size
@@ -189,6 +251,8 @@ class Position:
     is_demo: bool = False
     leverage: float = 100.0
     required_margin: float = 0.0
+    liquidation_price: float | None = None
+    bankruptcy_price: float | None = None
 
     def update_pnl(
         self,
@@ -246,6 +310,8 @@ class Position:
             "is_demo": self.is_demo,
             "leverage": self.leverage,
             "required_margin": round(self.required_margin, 2),
+            "liquidation_price": self.liquidation_price,
+            "bankruptcy_price": self.bankruptcy_price,
         }
 
 
@@ -262,6 +328,7 @@ class AccountSummary:
     winning_trades: int = 0
     losing_trades: int = 0
     win_rate: float = 0.0
+    open_positions: int = 0
 
     def update_totals(self) -> None:
         self.equity = round(self.balance + self.unrealized_pnl, 2)
@@ -289,4 +356,5 @@ class AccountSummary:
             "winning_trades": self.winning_trades,
             "losing_trades": self.losing_trades,
             "win_rate": self.win_rate,
+            "open_positions": self.open_positions,
         }

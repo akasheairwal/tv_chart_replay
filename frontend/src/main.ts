@@ -5,6 +5,16 @@ import { PythonBridge } from './bridge/python-bridge';
 function setStatus(elementId: string, text: string, state?: 'ok' | 'err'): void {
   const el = document.getElementById(elementId);
   if (!el) return;
+  const statusMsg = el.querySelector('#status-message');
+  if (statusMsg) {
+    statusMsg.textContent = text;
+    const dot = el.querySelector('.status-indicator-dot');
+    if (dot) {
+      dot.classList.remove('ok', 'err');
+      if (state) dot.classList.add(state);
+    }
+    return;
+  }
   const label = el.querySelector('.status-label');
   if (label) {
     label.textContent = text;

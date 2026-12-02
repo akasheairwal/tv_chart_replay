@@ -3,6 +3,7 @@
  */
 
 import type { PositionDefinition } from '../trading/trading-types';
+import { getSymbolContractDetails } from '../trading/risk-calculator';
 import { getIcon } from './icons';
 
 export interface PartialCloseRequest {
@@ -130,7 +131,10 @@ export class PartialCloseDialog {
     const remainQty = Math.max(0, round2(this.currentPos.quantity - closeQty));
 
     const isLong = this.currentPos.side === 'LONG' || (this.currentPos.side as any) === 'BUY';
-    const multiplier = this.currentPos.entry_price < 50 && this.currentPos.quantity <= 100 ? 100000.0 : 1.0;
+    const { contractSize: multiplier } = getSymbolContractDetails(
+      this.currentPos.symbol,
+      this.currentPos.entry_price,
+    );
     const diff = (this.currentPrice - this.currentPos.entry_price) * (isLong ? 1 : -1);
     const estPnl = diff * closeQty * multiplier;
 

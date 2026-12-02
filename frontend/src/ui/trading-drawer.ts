@@ -10,6 +10,12 @@ import type { AuthModal } from './auth-modal';
 import type { AccountSummary, PositionDefinition, TradeRecord } from '../trading/trading-types';
 import { getIcon } from './icons';
 import { CapitalPopoverManager } from './capital-popover';
+import {
+  calculatePositionBankruptcyPrice,
+  calculatePositionLiquidationPrice,
+  getDefaultLeverage,
+  getSymbolContractDetails,
+} from '../trading/risk-calculator';
 
 export class TradingDrawer {
   private readonly container: HTMLElement;
@@ -36,10 +42,20 @@ export class TradingDrawer {
 
   private currentHeight = 200;
   private isMaximized = false;
+  private isLiquidating = false;
 
   private isDemoMode(): boolean {
-    if (!this.authState) return true;
-    return this.authState.isDemo() || this.authState.isGuest() || !this.authState.isAuthenticated();
+    if (this.authState) return this.authState.isDemo();
+    if (typeof sessionStorage !== 'undefined') {
+      if (sessionStorage.getItem('trading_mode') === 'demo') return true;
+      if (
+        sessionStorage.getItem('demo_account_balance') !== null &&
+        sessionStorage.getItem('paper_account_balance') === null
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   constructor(
@@ -53,6 +69,8 @@ export class TradingDrawer {
     private readonly authState?: AuthStateManager | null,
     private readonly authModal?: AuthModal | null,
     private readonly onToast?: (msg: string) => void,
+    private readonly onClosePosition?: (positionId: string, currentPrice: number) => void,
+    private readonly onForceLiquidate?: () => void,
   ) {
     this.onAccountSummaryUpdated = onAccountSummaryUpdated;
 
@@ -64,12 +82,13 @@ export class TradingDrawer {
       }
     }
 
-    // Restore demo balance from sessionStorage if in demo/guest mode
-    if (typeof sessionStorage !== 'undefined' && this.isDemoMode()) {
-      const savedDemoBal = sessionStorage.getItem('demo_account_balance');
-      if (savedDemoBal) {
-        const bal = parseFloat(savedDemoBal);
-        if (!isNaN(bal) && bal > 0) {
+    // Restore balance from sessionStorage (preserve 0.00 bankrupt balance)
+    if (typeof sessionStorage !== 'undefined') {
+      const balKey = this.isDemoMode() ? 'demo_account_balance' : 'paper_account_balance';
+      const savedBal = sessionStorage.getItem(balKey);
+      if (savedBal !== null) {
+        const bal = parseFloat(savedBal);
+        if (!isNaN(bal) && bal >= 0) {
           this.currentAccount.balance = bal;
           this.currentAccount.equity = bal;
           this.currentAccount.free_margin = bal;
@@ -184,11 +203,12 @@ export class TradingDrawer {
                 <th>TP</th>
                 <th>Unrealized PnL</th>
                 <th>Pips</th>
+                <th>Liq. Price</th>
                 <th class="action-th">Action</th>
               </tr>
             </thead>
             <tbody id="positions-tbody">
-              <tr><td colspan="10" class="session-empty">No open positions.</td></tr>
+              <tr><td colspan="11" class="session-empty">No open positions.</td></tr>
             </tbody>
           </table>
         </div>
@@ -549,12 +569,23 @@ export class TradingDrawer {
     return { ...this.currentAccount };
   }
 
+  setAccount(account: AccountSummary): void {
+    this.currentAccount = {
+      ...this.currentAccount,
+      ...account,
+    };
+    const totalLots = this.currentPositions.reduce((sum, p) => sum + (p.quantity || 0), 0);
+    this.updateMetrics(this.currentAccount, this.currentPositions.length, totalLots);
+    this.renderAccountCards(this.currentAccount);
+    this.onAccountSummaryUpdated?.(this.currentAccount);
+  }
+
   async resetAccount(initialBalance: number, clearJournal: boolean = false): Promise<void> {
     return this.handleResetBalance(initialBalance, clearJournal);
   }
 
   applyRealizedPnl(pnl: number): void {
-    const isDemo = this.isDemoMode();
+    const balKey = this.isDemoMode() ? 'demo_account_balance' : 'paper_account_balance';
     let newBal = Math.round((this.currentAccount.balance + pnl) * 100) / 100;
     if (newBal < 0 && this.currentPositions.length === 0) {
       newBal = 0.0;
@@ -562,12 +593,31 @@ export class TradingDrawer {
     this.currentAccount.balance = newBal;
     this.currentAccount.equity = Math.round((newBal + this.currentAccount.unrealized_pnl) * 100) / 100;
     this.currentAccount.free_margin = Math.round((this.currentAccount.equity - this.currentAccount.margin_used) * 100) / 100;
-    if (isDemo && typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem('demo_account_balance', String(newBal));
+    this.currentAccount.margin_level =
+      this.currentAccount.margin_used > 0
+        ? Math.round((this.currentAccount.equity / this.currentAccount.margin_used) * 1000) / 10
+        : 0;
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(balKey, String(newBal));
     }
     this.updateMetrics(this.currentAccount, this.currentPositions.length, 0);
     this.renderAccountCards(this.currentAccount);
     this.onAccountSummaryUpdated?.(this.currentAccount);
+
+    if (
+      !this.isLiquidating &&
+      this.currentPositions.length > 0 &&
+      (this.currentAccount.equity <= 0 ||
+        (this.currentAccount.margin_used > 0 && (this.currentAccount.margin_level ?? 0) <= 30)) &&
+      this.onForceLiquidate
+    ) {
+      this.isLiquidating = true;
+      try {
+        this.onForceLiquidate();
+      } finally {
+        this.isLiquidating = false;
+      }
+    }
   }
 
   setInMemoryPositions(positions: PositionDefinition[]): void {
@@ -575,12 +625,75 @@ export class TradingDrawer {
     const totalLots = positions.reduce((sum, p) => sum + (p.quantity || 0), 0);
     const totalUnrealized = positions.reduce((sum, p) => sum + (p.unrealized_pnl || 0), 0);
     const totalMarginUsed = positions.reduce((sum, p) => sum + (p.required_margin || 0), 0);
-    const curBal = this.isDemoMode() && typeof sessionStorage !== 'undefined'
-      ? (parseFloat(sessionStorage.getItem('demo_account_balance') || '') || this.currentAccount.balance || 10000)
-      : (this.currentAccount.balance || 10000);
-    const curEquity = curBal + totalUnrealized;
-    const freeMargin = curEquity - totalMarginUsed;
+    const balKey = this.isDemoMode() ? 'demo_account_balance' : 'paper_account_balance';
+    let curBal = this.currentAccount.balance ?? 10000;
+    if (typeof sessionStorage !== 'undefined') {
+      const saved = sessionStorage.getItem(balKey);
+      if (saved !== null) {
+        const parsed = parseFloat(saved);
+        if (!isNaN(parsed)) {
+          curBal = parsed;
+        }
+      }
+    }
+    if (positions.length === 0 && curBal < 0) {
+      curBal = 0.0;
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(balKey, '0');
+      }
+    }
+
+    for (const p of positions) {
+      if (p.status === 'OPEN') {
+        const lev = p.leverage || getDefaultLeverage(p.symbol);
+        const otherPnl = positions
+          .filter((op) => op.status === 'OPEN' && op.position_id !== p.position_id)
+          .reduce((s, op) => s + (op.unrealized_pnl || 0), 0);
+        const effBal = curBal + otherPnl;
+        const effMargin = totalMarginUsed > 0 ? totalMarginUsed : p.required_margin;
+        if (p.bankruptcy_price === undefined) {
+          p.bankruptcy_price = calculatePositionBankruptcyPrice(
+            p.symbol,
+            p.side,
+            p.entry_price,
+            lev,
+            p.quantity,
+            effBal,
+          );
+        }
+        if (p.liquidation_price === undefined) {
+          p.liquidation_price = calculatePositionLiquidationPrice(
+            p.symbol,
+            p.side,
+            p.entry_price,
+            lev,
+            30.0,
+            p.quantity,
+            effBal,
+            effMargin,
+          );
+        }
+      }
+    }
+
+    const curEquity = Math.round((curBal + totalUnrealized) * 100) / 100;
+    const freeMargin = Math.round((curEquity - totalMarginUsed) * 100) / 100;
     const marginLevel = totalMarginUsed > 0 ? (curEquity / totalMarginUsed) * 100 : 0;
+
+    if (
+      !this.isLiquidating &&
+      positions.length > 0 &&
+      (curEquity <= 0 || (totalMarginUsed > 0 && marginLevel <= 30)) &&
+      this.onForceLiquidate
+    ) {
+      this.isLiquidating = true;
+      try {
+        this.onForceLiquidate();
+      } finally {
+        this.isLiquidating = false;
+      }
+      return;
+    }
 
     this.currentAccount = {
       ...this.currentAccount,
@@ -590,6 +703,7 @@ export class TradingDrawer {
       margin_used: totalMarginUsed,
       free_margin: freeMargin,
       margin_level: Math.round(marginLevel * 10) / 10,
+      open_positions: positions.length,
     };
 
     this.updateMetrics(this.currentAccount, positions.length, totalLots);
@@ -600,6 +714,7 @@ export class TradingDrawer {
     this.renderAccountCards(this.currentAccount);
     this.updateBadges();
     this.updateBulkButton();
+    this.onAccountSummaryUpdated?.(this.currentAccount);
   }
 
   async refresh(): Promise<void> {
@@ -641,8 +756,9 @@ export class TradingDrawer {
       if (accRes.ok && accRes.data && typeof accRes.data.balance === 'number') {
         const acc = accRes.data;
         this.currentAccount = acc;
-        if (isDemo && typeof sessionStorage !== 'undefined') {
-          sessionStorage.setItem('demo_account_balance', String(acc.balance));
+        if (typeof sessionStorage !== 'undefined') {
+          const balKey = isDemo ? 'demo_account_balance' : 'paper_account_balance';
+          sessionStorage.setItem(balKey, String(acc.balance));
         }
         if (this.onAccountSummaryUpdated) {
           this.onAccountSummaryUpdated(acc);
@@ -650,11 +766,12 @@ export class TradingDrawer {
         const totalLots = positions.reduce((sum, p) => sum + (p.quantity || 0), 0);
         this.updateMetrics(acc, positions.length, totalLots);
         this.renderAccountCards(acc);
-      } else if (isDemo && typeof sessionStorage !== 'undefined') {
-        const saved = sessionStorage.getItem('demo_account_balance');
-        if (saved) {
+      } else if (typeof sessionStorage !== 'undefined') {
+        const balKey = isDemo ? 'demo_account_balance' : 'paper_account_balance';
+        const saved = sessionStorage.getItem(balKey);
+        if (saved !== null) {
           const bal = parseFloat(saved);
-          if (!isNaN(bal) && bal > 0) {
+          if (!isNaN(bal) && bal >= 0) {
             this.currentAccount.balance = bal;
             this.currentAccount.equity = bal + this.currentAccount.unrealized_pnl;
             this.currentAccount.free_margin = this.currentAccount.equity - this.currentAccount.margin_used;
@@ -672,7 +789,7 @@ export class TradingDrawer {
       } else if (this.activeTab === 'journal') {
         const jrnRes = await this.bridge.callJson<{ ok: boolean; data?: TradeRecord[] }>(
           'getTradeJournal',
-          { is_demo: isDemo },
+          { is_demo: isDemo, token: token || undefined },
         );
         const records = jrnRes.ok && Array.isArray(jrnRes.data) ? jrnRes.data : [];
         this.currentJournal = records;
@@ -793,9 +910,17 @@ export class TradingDrawer {
   }
 
   private async handleAddBalance(amount: number, note: string): Promise<void> {
-    // 1. Immediate optimistic UI update
-    this.currentAccount.balance = Math.round((this.currentAccount.balance + amount) * 100) / 100;
-    this.currentAccount.equity = Math.round((this.currentAccount.balance + this.currentAccount.unrealized_pnl) * 100) / 100;
+    const isDemo = this.isDemoMode();
+    const token = this.authState?.getToken();
+    const balKey = isDemo ? 'demo_account_balance' : 'paper_account_balance';
+    const prevAccount = { ...this.currentAccount };
+    const prevStoredBal = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(balKey) : null;
+
+    // 1. Immediate optimistic UI update (respecting NBP $0.00 floor)
+    const baseBal = Math.max(0, this.currentAccount.balance);
+    const nextBal = Math.round((baseBal + amount) * 100) / 100;
+    this.currentAccount.balance = nextBal;
+    this.currentAccount.equity = Math.round((nextBal + this.currentAccount.unrealized_pnl) * 100) / 100;
     this.currentAccount.free_margin = Math.round((this.currentAccount.equity - this.currentAccount.margin_used) * 100) / 100;
     this.updateMetrics(this.currentAccount, this.currentPositions.length, 0);
     this.renderAccountCards(this.currentAccount);
@@ -803,11 +928,8 @@ export class TradingDrawer {
       this.onAccountSummaryUpdated(this.currentAccount);
     }
 
-    const isDemo = this.isDemoMode();
-    const token = this.authState?.getToken();
-
-    if (isDemo && typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem('demo_account_balance', String(this.currentAccount.balance));
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(balKey, String(this.currentAccount.balance));
     }
 
     if (!this.bridge) {
@@ -825,22 +947,28 @@ export class TradingDrawer {
       }
 
       if (token && !isDemo) {
-        const res = await this.bridge.callJson<{ ok: boolean; data?: { balance: number } }>(
+        const res = await this.bridge.callJson<{ ok: boolean; data?: { balance: number }; error?: string }>(
           'authAddBalance',
           { token, amount, note },
         );
-        if (res?.ok && res.data?.balance !== undefined) {
+        if (!res?.ok) {
+          throw new Error(res?.error || 'Request failed');
+        }
+        if (res.data?.balance !== undefined) {
           this.authState?.updateUser({ balance: res.data.balance });
           this.currentAccount.balance = res.data.balance;
           this.currentAccount.equity = Math.round((res.data.balance + this.currentAccount.unrealized_pnl) * 100) / 100;
           this.currentAccount.free_margin = Math.round((this.currentAccount.equity - this.currentAccount.margin_used) * 100) / 100;
+          if (typeof sessionStorage !== 'undefined') {
+            sessionStorage.setItem(balKey, String(res.data.balance));
+          }
           this.updateMetrics(this.currentAccount, this.currentPositions.length, 0);
           this.renderAccountCards(this.currentAccount);
           this.onAccountSummaryUpdated?.(this.currentAccount);
         }
-        this.onToast?.(`💰 Added $${amount.toLocaleString()} to account balance`);
+        this.onToast?.(`💰 Added $${amount.toLocaleString()} to paper balance`);
       } else {
-        const res = await this.bridge.callJson<{ ok: boolean; data?: AccountSummary }>(
+        const res = await this.bridge.callJson<{ ok: boolean; data?: AccountSummary; error?: string }>(
           'addAccountBalance',
           {
             amount,
@@ -849,13 +977,16 @@ export class TradingDrawer {
             token: token || undefined,
           },
         );
-        if (res?.ok && res.data?.balance !== undefined) {
+        if (!res?.ok) {
+          throw new Error(res?.error || 'Request failed');
+        }
+        if (res.data?.balance !== undefined) {
           this.currentAccount = {
             ...this.currentAccount,
             ...res.data,
           };
-          if (isDemo && typeof sessionStorage !== 'undefined') {
-            sessionStorage.setItem('demo_account_balance', String(res.data.balance));
+          if (typeof sessionStorage !== 'undefined') {
+            sessionStorage.setItem(balKey, String(res.data.balance));
           }
           this.updateMetrics(this.currentAccount, this.currentPositions.length, 0);
           this.renderAccountCards(this.currentAccount);
@@ -865,27 +996,45 @@ export class TradingDrawer {
       }
       await this.refresh();
     } catch (err: any) {
+      this.currentAccount = prevAccount;
+      if (typeof sessionStorage !== 'undefined') {
+        if (prevStoredBal !== null) sessionStorage.setItem(balKey, prevStoredBal);
+        else sessionStorage.removeItem(balKey);
+      }
+      const totalLots = this.currentPositions.reduce((sum, p) => sum + (p.quantity || 0), 0);
+      this.updateMetrics(this.currentAccount, this.currentPositions.length, totalLots);
+      this.renderAccountCards(this.currentAccount);
+      this.onAccountSummaryUpdated?.(this.currentAccount);
       this.onToast?.(`Deposit failed: ${err.message || 'unknown error'}`);
     }
   }
 
   private async handleResetBalance(initialBalance: number, clearJournal: boolean): Promise<void> {
+    const isDemo = this.isDemoMode();
+    const token = this.authState?.getToken();
+    const balKey = isDemo ? 'demo_account_balance' : 'paper_account_balance';
+    const prevAccount = { ...this.currentAccount };
+    const prevPositions = [...this.currentPositions];
+    const prevStoredBal = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(balKey) : null;
+
     // 1. Immediate optimistic UI reset
     this.currentAccount.balance = initialBalance;
     this.currentAccount.equity = initialBalance;
     this.currentAccount.free_margin = initialBalance;
+    this.currentAccount.margin_used = 0;
+    this.currentAccount.margin_level = 0;
     this.currentAccount.unrealized_pnl = 0;
+    this.currentAccount.open_positions = 0;
     this.currentPositions = [];
     this.updateMetrics(this.currentAccount, 0, 0);
     this.renderPositions([]);
     this.renderAccountCards(this.currentAccount);
+    this.updateBadges();
+    this.updateBulkButton();
     this.onAccountSummaryUpdated?.(this.currentAccount);
 
-    const isDemo = this.isDemoMode();
-    const token = this.authState?.getToken();
-
-    if (isDemo && typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem('demo_account_balance', String(initialBalance));
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(balKey, String(initialBalance));
     }
 
     if (!this.bridge) {
@@ -903,34 +1052,43 @@ export class TradingDrawer {
       }
 
       if (token && !isDemo) {
-        const res = await this.bridge.callJson<{ ok: boolean; data?: { balance: number } }>(
+        const res = await this.bridge.callJson<{ ok: boolean; data?: { balance: number }; error?: string }>(
           'authResetAccount',
           { token, initial_balance: initialBalance, clear_journal: clearJournal },
         );
-        if (res?.ok && res.data?.balance !== undefined) {
+        if (!res?.ok) {
+          throw new Error(res?.error || 'Request failed');
+        }
+        if (res.data?.balance !== undefined) {
           this.authState?.updateUser({ balance: res.data.balance });
           this.currentAccount.balance = res.data.balance;
           this.currentAccount.equity = res.data.balance;
           this.currentAccount.free_margin = res.data.balance;
+          if (typeof sessionStorage !== 'undefined') {
+            sessionStorage.setItem(balKey, String(res.data.balance));
+          }
           this.updateMetrics(this.currentAccount, 0, 0);
           this.renderAccountCards(this.currentAccount);
           this.onAccountSummaryUpdated?.(this.currentAccount);
         }
         this.onToast?.(`🔄 Paper balance reset to $${initialBalance.toLocaleString()}`);
       } else {
-        const res = await this.bridge.callJson<{ ok: boolean; data?: AccountSummary }>('resetAccount', {
+        const res = await this.bridge.callJson<{ ok: boolean; data?: AccountSummary; error?: string }>('resetAccount', {
           initial_balance: initialBalance,
           clear_journal: clearJournal,
           is_demo: isDemo,
           token: token || undefined,
         });
-        if (res?.ok && res.data?.balance !== undefined) {
+        if (!res?.ok) {
+          throw new Error(res?.error || 'Request failed');
+        }
+        if (res.data?.balance !== undefined) {
           this.currentAccount = {
             ...this.currentAccount,
             ...res.data,
           };
-          if (isDemo && typeof sessionStorage !== 'undefined') {
-            sessionStorage.setItem('demo_account_balance', String(res.data.balance));
+          if (typeof sessionStorage !== 'undefined') {
+            sessionStorage.setItem(balKey, String(res.data.balance));
           }
           this.updateMetrics(this.currentAccount, 0, 0);
           this.renderAccountCards(this.currentAccount);
@@ -940,6 +1098,19 @@ export class TradingDrawer {
       }
       await this.refresh();
     } catch (err: any) {
+      this.currentAccount = prevAccount;
+      this.currentPositions = prevPositions;
+      if (typeof sessionStorage !== 'undefined') {
+        if (prevStoredBal !== null) sessionStorage.setItem(balKey, prevStoredBal);
+        else sessionStorage.removeItem(balKey);
+      }
+      const totalLots = prevPositions.reduce((sum, p) => sum + (p.quantity || 0), 0);
+      this.updateMetrics(this.currentAccount, prevPositions.length, totalLots);
+      this.renderPositions(prevPositions);
+      this.renderAccountCards(this.currentAccount);
+      this.updateBadges();
+      this.updateBulkButton();
+      this.onAccountSummaryUpdated?.(this.currentAccount);
       this.onToast?.(`Reset failed: ${err.message || 'unknown error'}`);
     }
   }
@@ -947,7 +1118,7 @@ export class TradingDrawer {
   private renderPositions(positions: PositionDefinition[]): void {
     const tbody = this.container.querySelector('#positions-tbody')!;
     if (positions.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="10" class="session-empty">No open positions.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="11" class="session-empty">No open positions.</td></tr>';
       return;
     }
 
@@ -961,14 +1132,14 @@ export class TradingDrawer {
         const slDisplay = p.stop_loss !== undefined && p.stop_loss !== null && p.stop_loss > 0 ? p.stop_loss.toFixed(4) : '-';
         const tpDisplay = p.take_profit !== undefined && p.take_profit !== null && p.take_profit > 0 ? p.take_profit.toFixed(4) : '-';
 
-        // Calculate pips displacement
+        // Calculate pips displacement using unified contract specification
         let pipsVal = p.pips;
         if (pipsVal === undefined) {
-          const pipMult = p.symbol.toUpperCase().includes('JPY') ? 100 : 10000;
+          const { pipSize } = getSymbolContractDetails(p.symbol, p.entry_price);
           const diff = isLong
             ? (p.current_price - p.entry_price)
             : (p.entry_price - p.current_price);
-          pipsVal = diff * pipMult;
+          pipsVal = pipSize > 0 ? diff / pipSize : 0;
         }
         const pipsText = `${pipsVal >= 0 ? '+' : ''}${pipsVal.toFixed(1)}p`;
         const pipsClass = pipsVal > 0 ? 'pnl-green' : pipsVal < 0 ? 'pnl-red' : 'pnl-zero';
@@ -979,6 +1150,15 @@ export class TradingDrawer {
               : ((p.entry_price - p.current_price) / p.entry_price) * 100)
           : 0;
         const pctStr = ` (${pctChange >= 0 ? '+' : ''}${pctChange.toFixed(2)}%)`;
+
+        const liqPrice = p.liquidation_price;
+        const liqDisplay = liqPrice !== undefined && liqPrice !== null && liqPrice > 0 ? liqPrice.toFixed(4) : '-';
+        let liqClass = '';
+        if (liqPrice !== undefined && liqPrice !== null && liqPrice > 0 && p.current_price > 0) {
+          const distRatio = Math.abs(p.current_price - liqPrice) / p.current_price;
+          if (distRatio <= 0.02) liqClass = 'liq-danger';
+          else if (distRatio <= 0.05) liqClass = 'liq-warning';
+        }
 
         return `
           <tr data-id="${p.position_id}">
@@ -997,6 +1177,7 @@ export class TradingDrawer {
             </td>
             <td class="${pnlClass}">${pnlVal >= 0 ? '+' : ''}$${pnlVal.toFixed(2)}${pctStr}</td>
             <td class="pips-cell ${pipsClass}"><strong>${pipsText}</strong></td>
+            <td class="liq-cell ${liqClass}" title="Estimated Stop-Out Liquidation Price">${liqDisplay}</td>
             <td class="action-cell">
               <div class="micro-action-group">
                 <button type="button" class="drawer-action-btn micro-action-btn modify-pos-btn" data-id="${p.position_id}" title="Modify SL / TP Targets">${getIcon('target')}</button>
@@ -1305,11 +1486,21 @@ export class TradingDrawer {
   }
 
   private async handleClosePosition(positionId: string, currentPrice: number): Promise<void> {
-    if (!this.bridge) return;
+    if (!this.bridge) {
+      this.onClosePosition?.(positionId, currentPrice);
+      return;
+    }
     try {
+      if (typeof this.bridge.connect === 'function') {
+        const isConnected = await this.bridge.connect();
+        if (!isConnected) {
+          this.onClosePosition?.(positionId, currentPrice);
+          return;
+        }
+      }
       await this.bridge.callJson('closePosition', {
         position_id: positionId,
-        exit_price: currentPrice,
+        current_price: currentPrice,
         reason: 'MANUAL_CLOSE',
       });
       void this.refresh();

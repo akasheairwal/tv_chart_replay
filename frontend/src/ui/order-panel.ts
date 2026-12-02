@@ -6,7 +6,7 @@ import type { PythonBridge } from '../bridge/python-bridge';
 import type { AuthStateManager } from '../auth/auth-state';
 import type { PaperTradingModeDialog } from './paper-trading-mode-dialog';
 import type { AuthModal } from './auth-modal';
-import { calculateRiskMetrics } from '../trading/risk-calculator';
+import { calculateRiskMetrics, getSymbolContractDetails } from '../trading/risk-calculator';
 import type {
   AccountSummary,
   OrderDefinition,
@@ -53,9 +53,15 @@ export class OrderPanel {
   }
 
   setSymbol(symbol: string): void {
-    this.currentSymbol = (symbol || 'EURUSD').toUpperCase();
+    const nextSym = (symbol || 'EURUSD').toUpperCase();
+    const changed = nextSym !== this.currentSymbol;
+    this.currentSymbol = nextSym;
     const symEl = this.container.querySelector('#order-sym-badge');
     if (symEl) symEl.textContent = this.currentSymbol;
+    if (changed) {
+      const priceEl = this.container.querySelector<HTMLInputElement>('#order-price-input');
+      if (priceEl) priceEl.value = '';
+    }
     this.updatePriceCards();
     this.updateSummary();
     this.updateRiskCalculation();
@@ -66,7 +72,10 @@ export class OrderPanel {
       this.currentPrice = price;
       const priceEl = this.container.querySelector<HTMLInputElement>('#order-price-input');
       if (priceEl && (!priceEl.value || priceEl.value === '0')) {
-        priceEl.value = price.toFixed(4);
+        const { pipSize } = getSymbolContractDetails(this.currentSymbol, price);
+        const isJpy = this.currentSymbol.includes('JPY');
+        const decimals = pipSize >= 1.0 ? 2 : isJpy ? 3 : pipSize >= 0.01 ? 2 : 5;
+        priceEl.value = price.toFixed(decimals);
       }
       this.updatePriceCards();
       this.updateSummary();
@@ -148,9 +157,9 @@ export class OrderPanel {
   }
 
   private updatePriceCards(): void {
+    const { pipSize } = getSymbolContractDetails(this.currentSymbol, this.currentPrice);
     const isJpy = this.currentSymbol.includes('JPY');
-    const isCrypto = this.currentPrice > 1000;
-    const pipSize = isCrypto ? 1.0 : isJpy ? 0.01 : 0.0001;
+    const isCrypto = pipSize >= 1.0 || (pipSize === 0.01 && !isJpy);
     const halfSpread = (this.spreadPips * pipSize) / 2;
 
     const bidPrice = Math.max(0, this.currentPrice - halfSpread);
@@ -493,9 +502,10 @@ export class OrderPanel {
     const lotInfo = el.querySelector<HTMLElement>('#order-lot-info')!;
 
     const updateLotInfo = (val: number) => {
+      const { contractSize, pipSize } = getSymbolContractDetails(this.currentSymbol, this.currentPrice);
       const isJpy = this.currentSymbol.includes('JPY');
-      const isCrypto = this.currentPrice > 1000;
-      const pipVal = val * (isCrypto ? 1 : isJpy ? 1000 : 10);
+      const rawPipVal = val * contractSize * pipSize;
+      const pipVal = isJpy && this.currentPrice > 0 ? rawPipVal / this.currentPrice : rawPipVal;
       if (lotInfo) {
         lotInfo.textContent = `${val.toFixed(2)} Lot ≈ $${pipVal.toFixed(2)} / pip`;
       }
@@ -765,7 +775,7 @@ export class OrderPanel {
     } else {
       const slVal = parseFloat(this.container.querySelector<HTMLInputElement>('#order-sl-input')!.value) || undefined;
       const tpVal = parseFloat(this.container.querySelector<HTMLInputElement>('#order-tp-input')!.value) || undefined;
-      const pipSize = basePrice > 1000 ? 1.0 : basePrice > 50 || this.currentSymbol.includes('JPY') ? 0.01 : 0.0001;
+      const { pipSize } = getSymbolContractDetails(this.currentSymbol, basePrice);
 
       if (slVal !== undefined && !isNaN(slVal) && slVal > 0) {
         const isNearPrice = basePrice > 0 && Math.abs(slVal - basePrice) / basePrice < 0.35;
@@ -795,10 +805,23 @@ export class OrderPanel {
       stop_loss: finalSl,
       take_profit: finalTp,
       current_market_price: basePrice,
+      leverage: this.leverage,
       is_demo: isDemo,
+      token: this.authState?.getToken() || undefined,
     };
 
     if (this.bridge) {
+      const promptAuth = () => {
+        if (this.authModal) {
+          this.authModal.show({
+            initialTab: 'login',
+            bannerMessage: 'An account is required to save trade history.',
+            onSuccess: () => {
+              void this.executeOrderWithParams(side, false);
+            },
+          });
+        }
+      };
       try {
         const res = await this.bridge.callJson<{ ok: boolean; data?: OrderDefinition; error?: string }>(
           'placeOrder',
@@ -807,18 +830,14 @@ export class OrderPanel {
         if (res.ok && res.data) {
           if (this.onOrderPlaced) this.onOrderPlaced(res.data);
         } else if (res.error === 'AUTHENTICATION_REQUIRED') {
-          if (this.authModal) {
-            this.authModal.show({
-              initialTab: 'login',
-              bannerMessage: 'An account is required to save trade history.',
-              onSuccess: () => {
-                void this.executeOrderWithParams(side, false);
-              },
-            });
-          }
+          promptAuth();
         }
-      } catch {
-        /* ignore */
+      } catch (err) {
+        if (String(err).includes('AUTHENTICATION_REQUIRED')) {
+          promptAuth();
+        } else if (!this.bridge.connected && this.onOrderPlaced) {
+          this.onOrderPlaced(payload);
+        }
       }
     } else {
       if (this.onOrderPlaced) this.onOrderPlaced(payload);

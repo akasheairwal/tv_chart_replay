@@ -3,6 +3,7 @@
  */
 
 import type { PositionDefinition } from '../trading/trading-types';
+import { getSymbolContractDetails } from '../trading/risk-calculator';
 import { getIcon } from './icons';
 
 export interface SlTpModificationRequest {
@@ -209,10 +210,12 @@ export class SlTpConfirmDialog {
 
   private getSymbolParams(position: PositionDefinition) {
     const isLong = position.side === 'LONG' || (position.side as any) === 'BUY';
-    const isCrypto = position.entry_price > 1000;
-    const isJpy = position.symbol.includes('JPY');
-    const pipSize = isCrypto ? 1.0 : isJpy ? 0.01 : 0.0001;
-    const multiplier = position.entry_price < 50 && position.quantity <= 100 ? 100000.0 : 1.0;
+    const { contractSize: multiplier, pipSize } = getSymbolContractDetails(
+      position.symbol,
+      position.entry_price,
+    );
+    const isJpy = position.symbol.toUpperCase().includes('JPY');
+    const isCrypto = pipSize >= 1.0 || (pipSize === 0.01 && !isJpy);
     const formatPrice = (val?: number | null, fallback = '') => {
       if (!val || val <= 0) return fallback;
       return isCrypto ? val.toFixed(2) : isJpy ? val.toFixed(3) : val.toFixed(5);

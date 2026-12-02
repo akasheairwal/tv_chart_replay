@@ -54,6 +54,11 @@ function formatMoney(val: number): string {
   });
 }
 
+function formatCurrency(val: number): string {
+  const num = typeof val === 'number' && !isNaN(val) ? val : 0;
+  return num < 0 ? `-$${formatMoney(Math.abs(num))}` : `$${formatMoney(num)}`;
+}
+
 function formatChipAmount(val: number): string {
   return val.toLocaleString('en-US');
 }
@@ -118,7 +123,7 @@ export class AddBalancePopover {
     const presets = this.options.presetAmounts || [500, 1000, 5000, 10000, 50000];
     const defaultAmt = this.options.defaultAmount ?? 5000;
     const curBal = this.options.currentBalance || 0;
-    const initialNewTotal = curBal + defaultAmt;
+    const initialNewTotal = Math.max(0, curBal) + defaultAmt;
 
     const chipsHtml = presets
       .map(
@@ -144,11 +149,11 @@ export class AddBalancePopover {
       <div class="capital-balance-preview">
         <div>
           <span class="capital-preview-label">Current: </span>
-          <span class="capital-preview-val" id="capital-cur-balance">$${formatMoney(curBal)}</span>
+          <span class="capital-preview-val" id="capital-cur-balance">${formatCurrency(curBal)}</span>
         </div>
         <div>
           <span class="capital-preview-label">New Total: </span>
-          <span class="capital-preview-val capital-preview-new" id="capital-new-total">$${formatMoney(initialNewTotal)}</span>
+          <span class="capital-preview-val capital-preview-new" id="capital-new-total">${formatCurrency(initialNewTotal)}</span>
         </div>
       </div>
 
@@ -271,8 +276,8 @@ export class AddBalancePopover {
 
     if (isValid) {
       const curBal = this.options.currentBalance || 0;
-      const newTotal = curBal + rawVal;
-      this.newTotalEl.textContent = `$${formatMoney(newTotal)}`;
+      const newTotal = Math.max(0, curBal) + rawVal;
+      this.newTotalEl.textContent = formatCurrency(newTotal);
       this.confirmBtn.disabled = false;
       this.confirmBtn.textContent = `Confirm Deposit (+$${formatChipAmount(rawVal)})`;
     } else {

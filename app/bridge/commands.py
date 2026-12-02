@@ -12,9 +12,8 @@ import logging
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from app.compat import QObject, Signal, Slot
-
 from app.bridge.events import json_default, serialize_payload
+from app.compat import QObject, Signal, Slot
 
 logger = logging.getLogger(__name__)
 
@@ -596,6 +595,20 @@ class BridgeCommandHandler(QObject):
 
     # -- trading simulation (Wave 9) ---------------------------------
 
+    def _resolve_auth_user(self, data: dict[str, Any]):
+        """Resolve an authenticated User from ``user_id`` or ``token`` in a command payload."""
+        if self._services is None:
+            return None
+        tok = data.get("token")
+        if tok and hasattr(self._services, "auth_service"):
+            u = self._services.auth_service.authenticate_token(str(tok))
+            if u is not None:
+                return u
+        uid = data.get("user_id")
+        if uid and uid != "local_default" and hasattr(self._services, "user_repo"):
+            return self._services.user_repo.get_by_id(str(uid))
+        return None
+
     @Slot(str, result=str)
     def placeOrder(self, payload_json: str) -> str:
         def action():
@@ -607,13 +620,18 @@ class BridgeCommandHandler(QObject):
                 engine = getattr(self._services, "replay_engine", None) or getattr(self._services, "replay_controller", None)
                 if engine:
                     try:
-                        state = engine.get_state() if hasattr(engine, "get_state") else None
-                        if state:
-                            cand = getattr(state, "current_candle", None) or (state.get("current_candle") if isinstance(state, dict) else None)
+                        if getattr(engine, "is_active", False) and hasattr(engine, "current_candle"):
+                            cand = engine.current_candle()
                             if cand and isinstance(cand, (list, tuple)) and len(cand) >= 5:
                                 mkt_price = float(cand[4])
-                            elif cand and isinstance(cand, dict):
-                                mkt_price = float(cand.get("close", 0.0))
+                        if mkt_price <= 0 and hasattr(engine, "get_state"):
+                            state = engine.get_state()
+                            if state:
+                                cand = getattr(state, "current_candle", None) or (state.get("current_candle") if isinstance(state, dict) else None)
+                                if cand and isinstance(cand, (list, tuple)) and len(cand) >= 5:
+                                    mkt_price = float(cand[4])
+                                elif cand and isinstance(cand, dict):
+                                    mkt_price = float(cand.get("close", 0.0))
                     except (AttributeError, KeyError, IndexError, ValueError, TypeError):
                         pass
 
@@ -626,6 +644,14 @@ class BridgeCommandHandler(QObject):
             lev_raw = data.get("leverage")
             clean_lev = float(lev_raw) if lev_raw is not None and float(lev_raw) > 0 else None
 
+            is_demo = bool(data.get("is_demo", False))
+            user_id = str(data.get("user_id", "local_default"))
+            if not is_demo:
+                user = self._resolve_auth_user(data)
+                if user is not None:
+                    user_id = user.id
+                    self._services.order_engine.sync_user_balance(user.id, user.balance, force=False)
+
             order = self._services.order_engine.place_order(
                 symbol=data.get("symbol", ""),
                 side=data.get("side", "BUY"),
@@ -637,9 +663,10 @@ class BridgeCommandHandler(QObject):
                 trailing_stop_pips=data.get("trailing_stop_pips"),
                 current_market_price=mkt_price,
                 timestamp=float(data.get("timestamp", 0.0)),
-                user_id=str(data.get("user_id", "local_default")),
-                is_demo=bool(data.get("is_demo", False)),
+                user_id=user_id,
+                is_demo=is_demo,
                 leverage=clean_lev,
+                enforce_margin=bool(data.get("enforce_margin", False)),
             )
             return order.to_dict()
 
@@ -667,7 +694,10 @@ class BridgeCommandHandler(QObject):
             if position_id_or_payload.startswith("{"):
                 data = json.loads(position_id_or_payload)
                 pid = data.get("position_id", "")
-                price = float(data.get("current_price", 0.0))
+                raw_price = data.get("current_price")
+                if raw_price is None:
+                    raw_price = data.get("exit_price")
+                price = float(raw_price or 0.0)
                 rsn = data.get("reason", "MANUAL")
                 if "close_quantity" in data and data["close_quantity"] is not None:
                     close_qty = float(data["close_quantity"])
@@ -677,6 +707,25 @@ class BridgeCommandHandler(QObject):
                 rsn = reason
             record = self._services.order_engine.close_position(pid, price, rsn, close_qty)
             return record or {}
+
+        return self._envelope(action)
+
+    @Slot(str, result=str)
+    @Slot(result=str)
+    def forceLiquidate(self, payload_json: str = "") -> str:
+        def action():
+            if self._services is None or not hasattr(self._services, "order_engine"):
+                raise RuntimeError("order engine unavailable")
+            is_demo = False
+            reason = "FORCE_LIQUIDATION"
+            if payload_json and payload_json.startswith("{"):
+                try:
+                    data = json.loads(payload_json)
+                    is_demo = bool(data.get("is_demo", False))
+                    reason = str(data.get("reason", "FORCE_LIQUIDATION"))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    pass
+            return self._services.order_engine.force_liquidate(is_demo=is_demo, reason=reason)
 
         return self._envelope(action)
 
@@ -714,24 +763,17 @@ class BridgeCommandHandler(QObject):
         def action():
             if self._services is None or not hasattr(self._services, "order_engine"):
                 return {}
-            user_id = None
             is_demo = False
             if payload_json and payload_json.startswith("{"):
                 try:
                     data = json.loads(payload_json)
-                    user_id = data.get("user_id")
                     is_demo = bool(data.get("is_demo", False))
-                    if not user_id and data.get("token") and hasattr(self._services, "auth_service"):
-                        u = self._services.auth_service.authenticate_token(data["token"])
-                        if u:
-                            user_id = u.id
-                except Exception:
+                    if not is_demo:
+                        u = self._resolve_auth_user(data)
+                        if u is not None:
+                            self._services.order_engine.sync_user_balance(u.id, u.balance, force=False)
+                except (ValueError, TypeError, json.JSONDecodeError):
                     pass
-            if user_id and not is_demo and hasattr(self._services, "user_repo"):
-                u = self._services.user_repo.get_by_id(user_id)
-                if u and hasattr(self._services, "order_engine"):
-                    self._services.order_engine.account.balance = u.balance
-                    self._services.order_engine.account.update_totals()
 
             return self._services.order_engine.get_account_summary(is_demo=is_demo)
 
@@ -751,7 +793,11 @@ class BridgeCommandHandler(QObject):
                     user_id = data.get("user_id")
                     if "is_demo" in data:
                         is_demo = bool(data["is_demo"])
-                except Exception:
+                    if not is_demo and not user_id and data.get("token"):
+                        u = self._resolve_auth_user(data)
+                        if u is not None:
+                            user_id = u.id
+                except (ValueError, TypeError, json.JSONDecodeError):
                     pass
             return self._services.order_engine.get_open_positions(user_id=user_id, is_demo=is_demo)
 
@@ -771,7 +817,11 @@ class BridgeCommandHandler(QObject):
                     user_id = data.get("user_id")
                     if "is_demo" in data:
                         is_demo = bool(data["is_demo"])
-                except Exception:
+                    if not is_demo and not user_id and data.get("token"):
+                        u = self._resolve_auth_user(data)
+                        if u is not None:
+                            user_id = u.id
+                except (ValueError, TypeError, json.JSONDecodeError):
                     pass
             return self._services.order_engine.get_pending_orders(user_id=user_id, is_demo=is_demo)
 
@@ -792,7 +842,11 @@ class BridgeCommandHandler(QObject):
                     user_id = data.get("user_id")
                     is_demo = bool(data.get("is_demo", False))
                     limit = int(data.get("limit", 100))
-                except Exception:
+                    if not is_demo and not user_id and data.get("token"):
+                        u = self._resolve_auth_user(data)
+                        if u is not None:
+                            user_id = u.id
+                except (ValueError, TypeError, json.JSONDecodeError):
                     pass
             if hasattr(self._services, "order_engine") and hasattr(self._services.order_engine, "get_trades"):
                 return self._services.order_engine.get_trades(limit=limit, user_id=user_id, is_demo=is_demo)
@@ -837,8 +891,8 @@ class BridgeCommandHandler(QObject):
             if user_id and not is_demo and hasattr(self._services, "auth_service"):
                 try:
                     self._services.auth_service.reset_account(user_id, balance)
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to persist reset balance for user %s: %s", user_id, exc)
             return summary.to_dict()
 
         return self._envelope(action)
@@ -863,25 +917,20 @@ class BridgeCommandHandler(QObject):
                         amount = float(parsed)
                     elif isinstance(parsed, dict):
                         amount = float(parsed.get("amount", 1000.0))
-                        user_id = parsed.get("user_id")
-                        if not user_id and parsed.get("token") and hasattr(self._services, "auth_service"):
-                            u = self._services.auth_service.authenticate_token(parsed["token"])
-                            if u:
-                                user_id = u.id
                         is_demo = bool(parsed.get("is_demo", False))
                         note = str(parsed.get("note", ""))
+                        if not is_demo:
+                            u = self._resolve_auth_user(parsed)
+                            if u is not None:
+                                user_id = u.id
+                                self._services.order_engine.sync_user_balance(u.id, u.balance, force=False)
                 except (ValueError, TypeError, json.JSONDecodeError):
                     pass
             summary = self._services.order_engine.add_balance(
                 amount, user_id=user_id, is_demo=is_demo, note=note
             )
-            if user_id and not is_demo and hasattr(self._services, "auth_service"):
-                try:
-                    new_user_bal = self._services.auth_service.add_balance(user_id, amount)
-                    self._services.order_engine.account.balance = new_user_bal
-                    self._services.order_engine.account.update_totals()
-                except Exception:
-                    pass
+            if user_id and not is_demo and hasattr(self._services, "user_repo"):
+                self._services.user_repo.update_balance(user_id, summary.balance)
             return summary.to_dict()
 
         return self._envelope(action)
@@ -919,8 +968,7 @@ class BridgeCommandHandler(QObject):
                 password=data.get("password", ""),
             )
             if hasattr(self._services, "order_engine"):
-                self._services.order_engine.account.balance = user.balance
-                self._services.order_engine.account.update_totals()
+                self._services.order_engine.sync_user_balance(user.id, user.balance, force=True)
             return {"user": user.to_dict(), "token": session.token}
 
         return self._envelope(action)
@@ -953,10 +1001,13 @@ class BridgeCommandHandler(QObject):
             user = self._services.auth_service.authenticate_token(tok)
             if user is None:
                 raise ValueError("Unauthorized or session expired")
+            user_dict = user.to_dict()
             if hasattr(self._services, "order_engine"):
-                self._services.order_engine.account.balance = user.balance
-                self._services.order_engine.account.update_totals()
-            return {"user": user.to_dict()}
+                self._services.order_engine.sync_user_balance(user.id, user.balance, force=False)
+                # Reflect live engine balance if active for this user
+                if getattr(self._services.order_engine, "_active_user_id", None) == user.id:
+                    user_dict["balance"] = round(self._services.order_engine.account.balance, 2)
+            return {"user": user_dict}
 
         return self._envelope(action)
 
@@ -967,7 +1018,12 @@ class BridgeCommandHandler(QObject):
                 return {}
             uid = user_id_or_payload
             if user_id_or_payload.startswith("{"):
-                uid = json.loads(user_id_or_payload).get("user_id", "")
+                data = json.loads(user_id_or_payload)
+                uid = data.get("user_id", "")
+                if not uid and data.get("token") and hasattr(self._services, "auth_service"):
+                    u = self._services.auth_service.authenticate_token(str(data["token"]))
+                    if u is not None:
+                        uid = u.id
             elif user_id_or_payload.startswith('"') and user_id_or_payload.endswith('"'):
                 uid = json.loads(user_id_or_payload)
             return self._services.trade_journal.get_user_stats(uid)
@@ -982,6 +1038,8 @@ class BridgeCommandHandler(QObject):
             data = json.loads(payload_json) if payload_json.startswith("{") else {}
             token = data.get("token", "")
             user = self._services.auth_service.authenticate_token(token)
+            if user is None and data.get("user_id"):
+                user = self._services.user_repo.get_by_id(str(data["user_id"]))
             if user is None:
                 raise ValueError("Unauthorized or session expired")
             init_bal = data.get("initial_balance")
@@ -1004,19 +1062,24 @@ class BridgeCommandHandler(QObject):
             data = json.loads(payload_json) if payload_json.startswith("{") else {}
             token = data.get("token", "")
             user = self._services.auth_service.authenticate_token(token)
+            if user is None and data.get("user_id"):
+                user = self._services.user_repo.get_by_id(str(data["user_id"]))
             if user is None:
                 raise ValueError("Unauthorized or session expired")
             amount = float(data.get("amount", 1000.0))
             if amount <= 0:
                 raise ValueError("Deposit amount must be positive")
             note = str(data.get("note", ""))
-            new_bal = self._services.auth_service.add_balance(user.id, amount)
             if hasattr(self._services, "order_engine"):
-                self._services.order_engine.add_balance(
+                self._services.order_engine.sync_user_balance(user.id, user.balance, force=False)
+                summary = self._services.order_engine.add_balance(
                     amount, user_id=user.id, is_demo=False, note=note
                 )
-                self._services.order_engine.account.balance = new_bal
-                self._services.order_engine.account.update_totals()
+                new_bal = summary.balance
+                if hasattr(self._services, "user_repo"):
+                    self._services.user_repo.update_balance(user.id, new_bal)
+            else:
+                new_bal = self._services.auth_service.add_balance(user.id, amount)
             return {"balance": new_bal}
 
         return self._envelope(action)

@@ -531,10 +531,7 @@ export class PositionOverlay {
       const color = isSl ? '#f23645' : '#089981';
       const pos = drag.position;
       const isLong = pos.side === 'LONG' || (pos.side as any) === 'BUY';
-      const isCrypto = pos.entry_price > 1000;
-      const isJpy = pos.symbol.includes('JPY');
-      const pipSize = isCrypto ? 1.0 : isJpy ? 0.01 : 0.0001;
-      const multiplier = pos.entry_price < 50 && pos.quantity <= 100 ? 100000.0 : 1.0;
+      const { contractSize: multiplier, pipSize } = getSymbolContractDetails(pos.symbol, pos.entry_price);
 
       const delta = (drag.currentPrice - pos.entry_price) * (isLong ? 1 : -1);
       const pips = (delta / pipSize).toFixed(1);

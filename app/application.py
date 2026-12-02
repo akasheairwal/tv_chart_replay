@@ -126,11 +126,16 @@ def build_context(
     watchlist_manager = WatchlistManager(paths.database_path)
     trade_journal = TradeJournal(paths.database_path)
     event_relay = BridgeEventRelay()
-    order_engine = OrderEngine(trade_journal, emit=event_relay.emit_event)
 
     user_repo = UserRepository(conn)
     session_repo = SessionRepository(conn)
     auth_service = AuthService(user_repo, session_repo)
+
+    order_engine = OrderEngine(
+        trade_journal,
+        emit=event_relay.emit_event,
+        on_balance_change=user_repo.update_balance,
+    )
 
     providers: list[DataProvider] = [DukascopyProvider(), YahooProvider(), BinanceProvider()]
     provider_registry = ProviderRegistry(providers)

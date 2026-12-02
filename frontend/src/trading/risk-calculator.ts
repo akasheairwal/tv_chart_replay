@@ -84,6 +84,110 @@ export function computePipValuePerLot(symbol: string, price: number): number {
   return contractSize * pipSize;
 }
 
+export function getDefaultLeverage(symbol: string): number {
+  const sym = (symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (
+    sym.includes('XAU') ||
+    sym.includes('GOLD') ||
+    sym.includes('XAG') ||
+    sym.includes('SILVER') ||
+    sym.includes('OIL') ||
+    sym.includes('WTI') ||
+    sym.includes('BRENT') ||
+    sym.includes('USOIL') ||
+    sym.includes('UKOIL')
+  ) {
+    return 50.0;
+  }
+  for (const idx of INDEX_TOKENS) {
+    if (sym.includes(idx)) return 20.0;
+  }
+  for (const tok of CRYPTO_TOKENS) {
+    if (sym.includes(tok)) return 20.0;
+  }
+  if (sym.endsWith('USDT') || sym.endsWith('USDC')) {
+    return 20.0;
+  }
+  if (sym.length === 6) {
+    const base = sym.substring(0, 3);
+    const quote = sym.substring(3, 6);
+    if (FOREX_CURRENCIES.has(base) && FOREX_CURRENCIES.has(quote)) {
+      return 100.0;
+    }
+  }
+  return 5.0;
+}
+
+export function calculateRequiredMargin(
+  symbol: string,
+  quantity: number,
+  price: number,
+  leverage?: number,
+): number {
+  const { contractSize } = getSymbolContractDetails(symbol, price);
+  const effLeverage = leverage && leverage > 0 ? leverage : getDefaultLeverage(symbol);
+  const notional = quantity * contractSize * price;
+  return Math.round((notional / effLeverage) * 100) / 100;
+}
+
+export function calculatePositionBankruptcyPrice(
+  symbol: string,
+  side: 'LONG' | 'SHORT' | 'BUY' | 'SELL',
+  entryPrice: number,
+  leverage?: number,
+  quantity = 1.0,
+  accountBalance?: number,
+): number {
+  if (!entryPrice || entryPrice <= 0) return 0;
+  const isLong = side === 'LONG' || side === 'BUY';
+  const { contractSize } = getSymbolContractDetails(symbol, entryPrice);
+  const effLeverage = leverage && leverage > 0 ? leverage : getDefaultLeverage(symbol);
+
+  if (accountBalance !== undefined && accountBalance !== null && quantity > 0 && contractSize > 0) {
+    const buffer = Math.max(0, accountBalance);
+    const priceMove = buffer / (quantity * contractSize);
+    const raw = isLong ? entryPrice - priceMove : entryPrice + priceMove;
+    return Math.max(0, +raw.toFixed(5));
+  }
+
+  const moveRatio = 1.0 / effLeverage;
+  const raw = isLong ? entryPrice * (1.0 - moveRatio) : entryPrice * (1.0 + moveRatio);
+  return Math.max(0, +raw.toFixed(5));
+}
+
+export function calculatePositionLiquidationPrice(
+  symbol: string,
+  side: 'LONG' | 'SHORT' | 'BUY' | 'SELL',
+  entryPrice: number,
+  leverage?: number,
+  stopOutPercent = 30.0,
+  quantity = 1.0,
+  accountBalance?: number,
+  requiredMargin?: number,
+): number {
+  if (!entryPrice || entryPrice <= 0) return 0;
+  const isLong = side === 'LONG' || side === 'BUY';
+  const { contractSize } = getSymbolContractDetails(symbol, entryPrice);
+  const effLeverage = leverage && leverage > 0 ? leverage : getDefaultLeverage(symbol);
+  const stopOutRatio = stopOutPercent / 100.0;
+
+  if (accountBalance !== undefined && accountBalance !== null && quantity > 0 && contractSize > 0) {
+    const effMargin =
+      requiredMargin && requiredMargin > 0
+        ? requiredMargin
+        : (quantity * contractSize * entryPrice) / effLeverage;
+    const maintenanceMargin = effMargin * stopOutRatio;
+    const buffer = accountBalance - maintenanceMargin;
+    const priceMove = buffer / (quantity * contractSize);
+    const raw = isLong ? entryPrice - priceMove : entryPrice + priceMove;
+    return Math.max(0, +raw.toFixed(5));
+  }
+
+  const moveRatio = Math.max(0, 1.0 - stopOutRatio) / effLeverage;
+  const raw = isLong ? entryPrice * (1.0 - moveRatio) : entryPrice * (1.0 + moveRatio);
+  return Math.max(0, +raw.toFixed(5));
+}
+
 export function calculateRiskMetrics(params: RiskCalculationParams): RiskCalculationResult {
   const {
     symbol,

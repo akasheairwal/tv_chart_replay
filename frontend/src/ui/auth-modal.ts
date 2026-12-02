@@ -18,6 +18,10 @@ interface AuthResponse {
   ok: boolean;
   user?: UserProfile;
   token?: string;
+  data?: {
+    user?: UserProfile;
+    token?: string;
+  };
   error?: string;
   message?: string;
 }
@@ -329,11 +333,13 @@ export class AuthModal {
         res = await r.json();
       }
 
-      if (res.ok && res.user && res.token) {
-        this.authState.setAuthenticated(res.user, res.token);
+      const resolvedUser = res.data?.user ?? res.user;
+      const resolvedToken = res.data?.token ?? res.token;
+      if (res.ok && resolvedUser && resolvedToken) {
+        this.authState.setAuthenticated(resolvedUser, resolvedToken);
         const cb = this.options?.onSuccess;
         this.close();
-        if (cb) cb(res.user);
+        if (cb) cb(resolvedUser);
       } else {
         this.showError(res.message || res.error || 'Invalid username or password.');
       }
@@ -406,11 +412,13 @@ export class AuthModal {
         res = await r.json();
       }
 
-      if (res.ok && res.user && res.token) {
-        this.authState.setAuthenticated(res.user, res.token);
+      const resolvedUser = res.data?.user ?? res.user;
+      const resolvedToken = res.data?.token ?? res.token;
+      if (res.ok && resolvedUser && resolvedToken) {
+        this.authState.setAuthenticated(resolvedUser, resolvedToken);
         const cb = this.options?.onSuccess;
         this.close();
-        if (cb) cb(res.user);
+        if (cb) cb(resolvedUser);
       } else {
         this.showError(res.message || res.error || 'Registration failed.');
       }
@@ -436,11 +444,13 @@ export class AuthModal {
           'authGetOrCreateLocalUser',
           { username: 'local_trader', initial_balance: 10000.0 },
         );
-        if (res.ok && res.user && res.token) {
-          this.authState.setAuthenticated(res.user, res.token);
+        const resolvedUser = res.data?.user ?? res.user;
+        const resolvedToken = res.data?.token ?? res.token;
+        if (res.ok && resolvedUser && resolvedToken) {
+          this.authState.setAuthenticated(resolvedUser, resolvedToken);
           const cb = this.options?.onSuccess;
           this.close();
-          if (cb) cb(res.user);
+          if (cb) cb(resolvedUser);
           return;
         }
       }
@@ -457,11 +467,13 @@ export class AuthModal {
         }),
       });
       const data: AuthResponse = await res.json();
-      if (data.ok && data.user && data.token) {
-        this.authState.setAuthenticated(data.user, data.token);
+      const resolvedUser = data.data?.user ?? data.user;
+      const resolvedToken = data.data?.token ?? data.token;
+      if (data.ok && resolvedUser && resolvedToken) {
+        this.authState.setAuthenticated(resolvedUser, resolvedToken);
         const cb = this.options?.onSuccess;
         this.close();
-        if (cb) cb(data.user);
+        if (cb) cb(resolvedUser);
       } else {
         this.showError(data.message || 'Could not create quick local profile.');
       }

@@ -27,9 +27,14 @@ import { ChartCornerSettingsPopup } from './ui/chart-corner-settings';
 import { AuthStateManager } from './auth/auth-state';
 import { PaperTradingModeDialog } from './ui/paper-trading-mode-dialog';
 import { AuthModal } from './ui/auth-modal';
+import { BottomBar } from './ui/bottom-bar';
 import { UserNavWidget } from './ui/user-nav-widget';
-import type { PositionDefinition } from './trading/trading-types';
-import { getSymbolContractDetails } from './trading/risk-calculator';
+import type { AccountSummary, OrderDefinition, PositionDefinition } from './trading/trading-types';
+import {
+  calculateRequiredMargin,
+  getDefaultLeverage,
+  getSymbolContractDetails,
+} from './trading/risk-calculator';
 
 interface RequestResponse {
   ok: boolean;
@@ -86,6 +91,7 @@ export class App {
   private quickTrade: QuickTradeOverlay | null = null;
   private orderPanel: OrderPanel | null = null;
   private tradingDrawer: TradingDrawer | null = null;
+  private bottomBar: BottomBar | null = null;
   private slTpConfirmDialog: SlTpConfirmDialog | null = null;
   private partialCloseDialog: PartialCloseDialog | null = null;
   private chartContextMenu: ChartContextMenu | null = null;
@@ -339,6 +345,15 @@ export class App {
       this.authModal,
     );
 
+    const statusBarEl = document.getElementById('status-bar');
+    if (statusBarEl) {
+      this.bottomBar = new BottomBar(statusBarEl, () => {
+        if (this.tradingDrawer) {
+          this.tradingDrawer.setCollapsed(!this.tradingDrawer.isCollapsed());
+        }
+      });
+    }
+
     const drawerContainer = document.getElementById('trading-drawer-container');
     if (drawerContainer) {
       this.tradingDrawer = new TradingDrawer(
@@ -350,15 +365,22 @@ export class App {
         },
         (account) => {
           this.orderPanel?.setAccountSummary(account);
+          this.bottomBar?.update(account);
         },
         (pos) => this.handleOpenModifySlTpModal(pos),
         (pos, price) => this.handleOpenPartialCloseModal(pos, price),
-        () => this.handlePanelTransition(),
+        (collapsed) => {
+          this.bottomBar?.setTerminalActive(!collapsed);
+          this.handlePanelTransition();
+        },
         this.authState,
         this.authModal,
         (msg) => this.showToast(msg),
+        (posId, price) => void this.handleClosePosition(posId, price),
+        () => void this.handleForceLiquidation(),
       );
       this.tradingDrawer.start();
+      this.bottomBar?.setTerminalActive(!this.tradingDrawer.isCollapsed());
     }
 
     // Wire toolbar buttons
@@ -551,29 +573,38 @@ export class App {
   }
 
   private inMemoryPositions: PositionDefinition[] = [];
+  private inMemoryOrders: OrderDefinition[] = [];
+  private isLiquidating = false;
   private lastPrice = 1.0850;
 
-  private handleOrderPlacement(order: any): void {
+  private handleOrderPlacement(order: OrderDefinition & { is_demo?: boolean }): void {
+    if (order?.status === 'REJECTED') {
+      this.showToast('❌ Order Rejected: insufficient equity or free margin', 4500);
+      return;
+    }
+    if (!this.bridge || !this.bridge.connected) {
+      this.handleBrowserOrder(order);
+      return;
+    }
     const sideText = order.side === 'BUY' ? 'BUY' : 'SELL';
     const lotText = order.quantity ? `${Number(order.quantity).toFixed(2)} Lots` : '';
     const prefix = order.is_demo ? '🧪 Demo Order Executed (Unsaved)' : '⚡ Order Executed';
     this.showToast(`${prefix}: ${sideText} ${lotText} (${order.order_type || 'MARKET'})`);
-    if (!this.bridge) {
-      this.handleBrowserOrder(order);
-    } else {
-      void this.refreshPositions();
-    }
+    void this.refreshPositions();
   }
 
-  private handleBrowserOrder(order: any): void {
-    const execPrice = order.current_market_price > 0 ? order.current_market_price : this.lastPrice;
+  private openBrowserPosition(order: OrderDefinition & { is_demo?: boolean }, execPrice: number): void {
+    const symbol = (order.symbol || this.activeSymbol || 'EURUSD').toUpperCase();
+    const qty = Number(order.quantity) || 1.0;
+    const leverage = Number(order.leverage) || getDefaultLeverage(symbol);
+    const requiredMargin = calculateRequiredMargin(symbol, qty, execPrice, leverage);
     const posId = `pos_${Math.random().toString(36).substring(2, 9)}`;
     const newPos: PositionDefinition = {
       position_id: posId,
-      symbol: order.symbol || this.activeSymbol || 'EURUSD',
+      symbol,
       side: order.side === 'BUY' ? 'LONG' : 'SHORT',
-      quantity: order.quantity || 1.0,
-      lot_size: order.quantity || 1.0,
+      quantity: qty,
+      lot_size: qty,
       entry_price: execPrice,
       current_price: execPrice,
       unrealized_pnl: 0,
@@ -583,25 +614,80 @@ export class App {
       take_profit: order.take_profit,
       opened_at: Math.floor(Date.now() / 1000),
       status: 'OPEN',
+      leverage,
+      required_margin: requiredMargin,
+      is_demo: Boolean(order.is_demo ?? this.authState.isDemo()),
     };
     this.inMemoryPositions.push(newPos);
     this.chart.setPositions(this.inMemoryPositions);
-    if (this.orderPanel) {
-      this.orderPanel.setPositions(this.inMemoryPositions);
+    this.orderPanel?.setPositions(this.inMemoryPositions);
+    this.tradingDrawer?.setInMemoryPositions(this.inMemoryPositions);
+  }
+
+  private handleBrowserOrder(order: OrderDefinition & { is_demo?: boolean }): void {
+    const curAcc = this.tradingDrawer?.getCurrentAccount();
+    const curEquity = curAcc ? curAcc.equity : 10000;
+    if (curEquity <= 0) {
+      this.showToast('❌ Order Rejected: insufficient equity ($0.00)', 4500);
+      return;
     }
-    if (this.tradingDrawer) {
-      this.tradingDrawer.setInMemoryPositions(this.inMemoryPositions);
+
+    const symbol = (order.symbol || this.activeSymbol || 'EURUSD').toUpperCase();
+    const qty = Number(order.quantity) || 1.0;
+    const orderType = order.order_type || 'MARKET';
+    const refPrice =
+      orderType === 'MARKET'
+        ? (order.current_market_price && order.current_market_price > 0 ? order.current_market_price : this.lastPrice)
+        : (order.price && order.price > 0 ? order.price : this.lastPrice);
+
+    const leverage = Number(order.leverage) || getDefaultLeverage(symbol);
+    const requiredMargin = calculateRequiredMargin(symbol, qty, refPrice, leverage);
+    const curFree = curAcc ? curAcc.free_margin : curEquity;
+    if (requiredMargin > curFree) {
+      this.showToast('❌ Order Rejected: insufficient free margin', 4500);
+      return;
     }
+
+    const sideText = order.side === 'BUY' ? 'BUY' : 'SELL';
+    const lotText = `${qty.toFixed(2)} Lots`;
+    const prefix = order.is_demo ? '🧪 Demo Order Executed (Unsaved)' : '⚡ Order Executed';
+
+    if (orderType === 'LIMIT' || orderType === 'STOP') {
+      this.inMemoryOrders.push({
+        ...order,
+        order_id: order.order_id || `ord_${Math.random().toString(36).substring(2, 9)}`,
+        symbol,
+        quantity: qty,
+        price: refPrice,
+        leverage,
+        required_margin: requiredMargin,
+        status: 'PENDING',
+        created_at: Math.floor(Date.now() / 1000),
+      });
+      this.showToast(`📌 Pending ${orderType} Order: ${sideText} ${lotText} @ ${refPrice}`);
+      return;
+    }
+
+    this.showToast(`${prefix}: ${sideText} ${lotText} (${orderType})`);
+    this.openBrowserPosition(order, refPrice);
   }
 
   private handleBrowserClosePosition(posId: string, currentPrice: number): void {
     const idx = this.inMemoryPositions.findIndex((p) => p.position_id === posId);
     if (idx >= 0) {
       const pos = this.inMemoryPositions[idx];
+      const closePrice =
+        currentPrice > 0
+          ? currentPrice
+          : pos.current_price > 0
+            ? pos.current_price
+            : this.lastPrice > 0
+              ? this.lastPrice
+              : pos.entry_price;
       const isLong = pos.side === 'LONG' || (pos.side as string) === 'BUY';
-      const diff = (currentPrice - pos.entry_price) * (isLong ? 1 : -1);
+      const diff = (closePrice - pos.entry_price) * (isLong ? 1 : -1);
       const { contractSize } = getSymbolContractDetails(pos.symbol, pos.entry_price);
-      const pnl = diff * pos.quantity * contractSize;
+      const pnl = Math.round(diff * pos.quantity * contractSize * 100) / 100;
       this.inMemoryPositions.splice(idx, 1);
       this.chart.setPositions(this.inMemoryPositions);
       if (this.orderPanel) {
@@ -733,56 +819,102 @@ export class App {
       this.orderPanel.setCurrentPrice(price);
     }
 
-    if (!this.bridge && this.inMemoryPositions.length > 0) {
-      // 1. Update unrealized pnl for open positions
-      for (const pos of this.inMemoryPositions) {
-        const isLong = pos.side === 'LONG' || (pos.side as string) === 'BUY';
-        const diff = (price - pos.entry_price) * (isLong ? 1 : -1);
-        const { contractSize } = getSymbolContractDetails(pos.symbol, pos.entry_price);
-        pos.current_price = price;
-        pos.unrealized_pnl = Math.round(diff * pos.quantity * contractSize * 100) / 100;
-      }
+    if (!this.bridge || !this.bridge.connected) {
+      const activeSym = this.activeSymbol ? this.activeSymbol.toUpperCase() : '';
 
-      // 2. Check SL and TP
-      const closedPosIds: string[] = [];
-      for (const pos of this.inMemoryPositions) {
-        const isLong = pos.side === 'LONG' || (pos.side as string) === 'BUY';
-        if (pos.stop_loss !== undefined && pos.stop_loss !== null && pos.stop_loss > 0) {
-          const slHit = isLong ? price <= pos.stop_loss : price >= pos.stop_loss;
-          if (slHit) {
-            closedPosIds.push(pos.position_id);
-            this.showToast(`🛑 Stop Loss Hit (${pos.symbol})`);
+      // 0. Check pending LIMIT/STOP orders in browser mode
+      if (this.inMemoryOrders.length > 0) {
+        const remainingOrders: OrderDefinition[] = [];
+        for (const ord of this.inMemoryOrders) {
+          const ordSym = (ord.symbol || '').toUpperCase();
+          if (activeSym && ordSym !== activeSym) {
+            remainingOrders.push(ord);
             continue;
           }
+          const target = ord.price || 0;
+          const isBuy = ord.side === 'BUY';
+          const triggered =
+            target > 0 &&
+            (ord.order_type === 'LIMIT'
+              ? isBuy
+                ? price <= target
+                : price >= target
+              : ord.order_type === 'STOP'
+                ? isBuy
+                  ? price >= target
+                  : price <= target
+                : false);
+          if (triggered) {
+            this.showToast(`⚡ Pending ${ord.order_type} Order Triggered (${ordSym})`);
+            this.openBrowserPosition(ord, target);
+          } else {
+            remainingOrders.push(ord);
+          }
         }
-        if (pos.take_profit !== undefined && pos.take_profit !== null && pos.take_profit > 0) {
-          const tpHit = isLong ? price >= pos.take_profit : price <= pos.take_profit;
-          if (tpHit) {
-            closedPosIds.push(pos.position_id);
-            this.showToast(`🎯 Take Profit Hit (${pos.symbol})`);
-            continue;
+        this.inMemoryOrders = remainingOrders;
+      }
+
+      if (this.inMemoryPositions.length > 0) {
+        // 1. Update unrealized PnL & pips for open positions matching active symbol
+        for (const pos of this.inMemoryPositions) {
+          if (activeSym && pos.symbol.toUpperCase() !== activeSym) continue;
+          const isLong = pos.side === 'LONG' || (pos.side as string) === 'BUY';
+          const diff = (price - pos.entry_price) * (isLong ? 1 : -1);
+          const { contractSize, pipSize } = getSymbolContractDetails(pos.symbol, pos.entry_price);
+          pos.current_price = price;
+          pos.unrealized_pnl = Math.round(diff * pos.quantity * contractSize * 100) / 100;
+          pos.pips = pipSize > 0 ? Math.round((diff / pipSize) * 10) / 10 : 0;
+        }
+
+        // 2. Check SL and TP
+        const closedPosIds: string[] = [];
+        for (const pos of this.inMemoryPositions) {
+          if (activeSym && pos.symbol.toUpperCase() !== activeSym) continue;
+          const isLong = pos.side === 'LONG' || (pos.side as string) === 'BUY';
+          if (pos.stop_loss !== undefined && pos.stop_loss !== null && pos.stop_loss > 0) {
+            const slHit = isLong ? price <= pos.stop_loss : price >= pos.stop_loss;
+            if (slHit) {
+              closedPosIds.push(pos.position_id);
+              this.showToast(`🛑 Stop Loss Hit (${pos.symbol})`);
+              continue;
+            }
+          }
+          if (pos.take_profit !== undefined && pos.take_profit !== null && pos.take_profit > 0) {
+            const tpHit = isLong ? price >= pos.take_profit : price <= pos.take_profit;
+            if (tpHit) {
+              closedPosIds.push(pos.position_id);
+              this.showToast(`🎯 Take Profit Hit (${pos.symbol})`);
+              continue;
+            }
+          }
+        }
+        for (const id of closedPosIds) {
+          this.handleBrowserClosePosition(id, price);
+        }
+
+        // 3. Always sync live unrealized PnL & pips across UI on every tick
+        this.chart.setPositions(this.inMemoryPositions);
+        this.orderPanel?.setPositions(this.inMemoryPositions);
+        this.tradingDrawer?.setInMemoryPositions(this.inMemoryPositions);
+
+        // 4. Check Stop-Out / Force Liquidation (ADR 0011)
+        if (this.tradingDrawer && this.inMemoryPositions.length > 0) {
+          const curAcc = this.tradingDrawer.getCurrentAccount();
+          const marginUsed = curAcc.margin_used || this.inMemoryPositions.reduce((s, p) => s + (p.required_margin || 0), 0);
+          const marginLevel = curAcc.margin_level ?? (marginUsed > 0 ? (curAcc.equity / marginUsed) * 100 : 999);
+          if (curAcc.equity <= 0 || (marginUsed > 0 && marginLevel <= 30)) {
+            void this.handleForceLiquidation();
           }
         }
       }
-      for (const id of closedPosIds) {
-        this.handleBrowserClosePosition(id, price);
-      }
-
-      // 3. Check Stop-Out / Force Liquidation (ADR 0011)
-      if (this.tradingDrawer && this.inMemoryPositions.length > 0) {
-        const curAcc = this.tradingDrawer.getCurrentAccount();
-        const totalUnrealized = this.inMemoryPositions.reduce((s, p) => s + (p.unrealized_pnl || 0), 0);
-        const marginUsed = this.inMemoryPositions.reduce((s, p) => s + (p.required_margin || 0), 0);
-        const curEquity = curAcc.balance + totalUnrealized;
-        const marginLevel = marginUsed > 0 ? (curEquity / marginUsed) * 100 : 999;
-
-        if (marginLevel <= 30 || curEquity <= 0) {
-          this.showToast('🚨 FORCE LIQUIDATION: Stop-Out Executed (Margin Level <= 30%)', 5000);
-          const sorted = [...this.inMemoryPositions].sort((a, b) => (a.unrealized_pnl || 0) - (b.unrealized_pnl || 0));
-          for (const p of sorted) {
-            this.handleBrowserClosePosition(p.position_id, price);
-          }
-        }
+    } else if (this.tradingDrawer) {
+      const curAcc = this.tradingDrawer.getCurrentAccount();
+      if (
+        curAcc.open_positions &&
+        curAcc.open_positions > 0 &&
+        (curAcc.equity <= 0 || (curAcc.margin_used > 0 && (curAcc.margin_level ?? 0) <= 30))
+      ) {
+        void this.handleForceLiquidation();
       }
     }
   }
@@ -1115,6 +1247,10 @@ export class App {
   }
 
   private updateStatusBar(message: string): void {
+    if (this.bottomBar) {
+      this.bottomBar.setStatus(message);
+      return;
+    }
     const statusBar = document.getElementById('status-bar');
     if (statusBar) {
       statusBar.textContent = message;
@@ -1138,6 +1274,15 @@ export class App {
 
     // Real-time trading position and PnL updates
     this.bridge.onEvent('trading.positions', (payload: unknown) => {
+      if (this.authState.isDemo()) return;
+      if (Array.isArray(payload)) {
+        this.chart.setPositions(payload as PositionDefinition[]);
+        this.orderPanel?.setPositions(payload as PositionDefinition[]);
+      }
+    });
+
+    this.bridge.onEvent('trading.demo_positions', (payload: unknown) => {
+      if (!this.authState.isDemo()) return;
       if (Array.isArray(payload)) {
         this.chart.setPositions(payload as PositionDefinition[]);
         this.orderPanel?.setPositions(payload as PositionDefinition[]);
@@ -1145,6 +1290,12 @@ export class App {
     });
 
     this.bridge.onEvent('trading.account', () => {
+      if (this.authState.isDemo()) return;
+      void this.tradingDrawer?.refresh();
+    });
+
+    this.bridge.onEvent('trading.demo_account', () => {
+      if (!this.authState.isDemo()) return;
       void this.tradingDrawer?.refresh();
     });
 
@@ -1197,9 +1348,12 @@ export class App {
     if (this.tradingDrawer) {
       await this.tradingDrawer.refresh();
     }
-    if (this.bridge) {
+    if (this.bridge && this.bridge.connected) {
       try {
-        const res = await this.bridge.callJson<{ ok: boolean; data?: PositionDefinition[] }>('getOpenPositions', {});
+        const res = await this.bridge.callJson<{ ok: boolean; data?: PositionDefinition[] }>('getOpenPositions', {
+          is_demo: this.authState.isDemo(),
+          token: this.authState.getToken() || undefined,
+        });
         if (res.ok && Array.isArray(res.data)) {
           this.chart.setPositions(res.data);
           this.orderPanel?.setPositions(res.data);
@@ -1211,7 +1365,7 @@ export class App {
   }
 
   private async handleClosePosition(posId: string, currentPrice: number): Promise<void> {
-    if (!this.bridge) {
+    if (!this.bridge || !this.bridge.connected) {
       this.handleBrowserClosePosition(posId, currentPrice);
       return;
     }
@@ -1219,6 +1373,8 @@ export class App {
       const res = await this.bridge.callJson<{ ok: boolean; data?: { pnl?: number; symbol?: string } }>('closePosition', {
         position_id: posId,
         current_price: currentPrice,
+        is_demo: this.authState.isDemo(),
+        token: this.authState.getToken() || undefined,
       });
       if (res.ok) {
         const pnl = res.data?.pnl ?? 0;
@@ -1229,6 +1385,77 @@ export class App {
       /* ignore */
     }
     await this.refreshPositions();
+  }
+
+  private async handleForceLiquidation(): Promise<void> {
+    if (this.isLiquidating) return;
+    this.isLiquidating = true;
+    try {
+      const price = this.lastPrice;
+      if (this.bridge && this.bridge.connected) {
+        const res = await this.bridge.callJson<{
+          ok: boolean;
+          data?: {
+            liquidated_positions?: unknown[];
+            final_balance?: number;
+            account?: AccountSummary;
+            liquidation_triggered?: boolean;
+          };
+        }>('forceLiquidate', {
+          current_price: price,
+          is_demo: this.authState.isDemo(),
+          token: this.authState.getToken() || undefined,
+        });
+        if (res.ok && res.data?.liquidation_triggered) {
+          if (res.data.account) {
+            this.tradingDrawer?.setAccount(res.data.account);
+          }
+          await this.refreshPositions();
+        }
+        return;
+      }
+
+      if (!this.tradingDrawer || this.inMemoryPositions.length === 0) return;
+      const curAcc = this.tradingDrawer.getCurrentAccount();
+      const sorted = [...this.inMemoryPositions].sort(
+        (a, b) => (a.unrealized_pnl || 0) - (b.unrealized_pnl || 0),
+      );
+      let runningBal = curAcc.balance;
+      for (const pos of sorted) {
+        const closePrice = pos.current_price > 0 ? pos.current_price : price > 0 ? price : pos.entry_price;
+        const isLong = pos.side === 'LONG' || (pos.side as string) === 'BUY';
+        const diff = (closePrice - pos.entry_price) * (isLong ? 1 : -1);
+        const { contractSize } = getSymbolContractDetails(pos.symbol, pos.entry_price);
+        runningBal += diff * pos.quantity * contractSize;
+      }
+      const finalBal = Math.max(0, Math.round(runningBal * 100) / 100);
+      const balKey = this.authState.isDemo() ? 'demo_account_balance' : 'paper_account_balance';
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(balKey, String(finalBal));
+      }
+      this.inMemoryPositions = [];
+      this.chart.setPositions([]);
+      this.orderPanel?.setPositions([]);
+      this.tradingDrawer.setInMemoryPositions([]);
+      const nextAcc: AccountSummary = {
+        ...curAcc,
+        balance: finalBal,
+        equity: finalBal,
+        margin_used: 0,
+        free_margin: finalBal,
+        margin_level: 0,
+        unrealized_pnl: 0,
+        open_positions: 0,
+      };
+      this.tradingDrawer.setAccount(nextAcc);
+      this.bottomBar?.update(nextAcc);
+      this.showToast(
+        '🚨 STOP-OUT LIQUIDATION: Margin Level dropped below 30%! Positions force-closed.',
+        6000,
+      );
+    } finally {
+      this.isLiquidating = false;
+    }
   }
 
   // ─── Session helpers ────────────────────────────────────────────────────

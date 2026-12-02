@@ -6,6 +6,7 @@ and institutional force liquidation (stop-out) with negative balance protection.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -17,11 +18,15 @@ from app.trading.models import (
     AccountSummary,
     Order,
     Position,
+    calculate_position_bankruptcy_price,
+    calculate_position_liquidation_price,
     calculate_required_margin,
     get_contract_multiplier,
     get_default_leverage,
     get_pip_size,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_target_price(
@@ -59,32 +64,83 @@ class OrderEngine:
         initial_balance: float = 10000.0,
         commission_per_trade: float = 0.0,
         emit: Callable[[str, Any], None] | None = None,
+        on_balance_change: Callable[[str, float], None] | None = None,
     ):
         self.journal = journal
         self.account = AccountSummary(balance=initial_balance, equity=initial_balance, free_margin=initial_balance)
         self._demo_account = AccountSummary(balance=initial_balance, equity=initial_balance, free_margin=initial_balance)
         self.commission_per_trade = commission_per_trade
         self.emit = emit
+        self.on_balance_change = on_balance_change
         self.orders: dict[str, Order] = {}
         self.positions: dict[str, Position] = {}
         self._demo_trades: list[dict[str, Any]] = []
         self._latest_prices: dict[str, float] = {}
         self._current_replay_timestamp: float = 0.0
+        self._active_user_id: str | None = None
         self._lock = threading.Lock()
 
+    def _notify_balance_change(self, user_id: str | None, new_balance: float) -> None:
+        if self.on_balance_change and user_id and user_id != "local_default":
+            try:
+                self.on_balance_change(user_id, round(float(new_balance), 2))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to persist balance change for user %s: %s", user_id, exc)
+
+    def sync_user_balance(self, user_id: str, balance: float, *, force: bool = False) -> None:
+        """Load a user's stored balance into the active engine when switching users."""
+        with self._lock:
+            if force or self._active_user_id != user_id:
+                self._active_user_id = user_id
+                self.account.balance = round(float(balance), 2)
+                self._recalculate_account_metrics()
+
+    def _update_positions_liquidation_prices(
+        self,
+        open_positions: list[Position],
+        target_account: AccountSummary,
+    ) -> None:
+        total_margin = target_account.margin_used
+        for pos in open_positions:
+            other_pnl = sum(p.unrealized_pnl for p in open_positions if p.position_id != pos.position_id)
+            eff_balance = target_account.balance + other_pnl
+            eff_margin = total_margin if total_margin > 0 else pos.required_margin
+            pos.bankruptcy_price = calculate_position_bankruptcy_price(
+                pos.symbol,
+                pos.side,
+                pos.entry_price,
+                pos.leverage,
+                quantity=pos.quantity,
+                account_balance=eff_balance,
+            )
+            pos.liquidation_price = calculate_position_liquidation_price(
+                pos.symbol,
+                pos.side,
+                pos.entry_price,
+                pos.leverage,
+                stop_out_percent=30.0,
+                quantity=pos.quantity,
+                account_balance=eff_balance,
+                required_margin=eff_margin,
+            )
+
     def _recalculate_account_metrics(self) -> None:
-        """Recalculate margin_used, unrealized_pnl, equity, free_margin, and margin_level for both accounts."""
+        """Recalculate margin_used, unrealized_pnl, equity, free_margin, margin_level, and liq prices for both accounts."""
         # 1. Live account
         live_open = [p for p in self.positions.values() if p.status == "OPEN" and not p.is_demo]
         self.account.margin_used = round(sum(p.required_margin for p in live_open), 2)
         self.account.unrealized_pnl = round(sum(p.unrealized_pnl for p in live_open), 2)
+        self.account.open_positions = len(live_open)
         self.account.update_totals()
+        self._update_positions_liquidation_prices(live_open, self.account)
 
         # 2. Demo account
         demo_open = [p for p in self.positions.values() if p.status == "OPEN" and p.is_demo]
         self._demo_account.margin_used = round(sum(p.required_margin for p in demo_open), 2)
         self._demo_account.unrealized_pnl = round(sum(p.unrealized_pnl for p in demo_open), 2)
+        self._demo_account.open_positions = len(demo_open)
         self._demo_account.update_totals()
+        self._update_positions_liquidation_prices(demo_open, self._demo_account)
 
     def reset_account(
         self,
@@ -117,6 +173,8 @@ class OrderEngine:
                 self._recalculate_account_metrics()
                 res = self._demo_account
             elif user_id is not None:
+                if user_id != "local_default":
+                    self._active_user_id = user_id
                 prev_trades = self.account.total_trades if not clear_journal else 0
                 prev_winning = self.account.winning_trades if not clear_journal else 0
                 prev_losing = self.account.losing_trades if not clear_journal else 0
@@ -137,6 +195,7 @@ class OrderEngine:
                 if clear_journal:
                     self.journal.clear(user_id=user_id)
                 self._recalculate_account_metrics()
+                self._notify_balance_change(user_id, self.account.balance)
                 res = self.account
             else:
                 prev_trades = self.account.total_trades if not clear_journal else 0
@@ -162,6 +221,7 @@ class OrderEngine:
                 if clear_journal:
                     self.journal.clear()
                 self._recalculate_account_metrics()
+                self._notify_balance_change(self._active_user_id, self.account.balance)
                 res = self.account
 
         if self.emit:
@@ -176,18 +236,23 @@ class OrderEngine:
         is_demo: bool = False,
         note: str = "",
     ) -> AccountSummary:
-        """Add funds to the paper trading account balance (deposit simulation)."""
+        """Add funds to the paper trading account balance (deposit simulation with NBP floor)."""
         with self._lock:
             amount_float = float(amount)
             if amount_float <= 0:
                 raise ValueError("Deposit amount must be positive")
             if is_demo:
-                self._demo_account.balance = round(self._demo_account.balance + amount_float, 2)
+                base_bal = max(0.0, self._demo_account.balance)
+                self._demo_account.balance = round(base_bal + amount_float, 2)
                 self._recalculate_account_metrics()
                 res = self._demo_account
             else:
-                self.account.balance = round(self.account.balance + amount_float, 2)
+                if user_id and user_id != "local_default":
+                    self._active_user_id = user_id
+                base_bal = max(0.0, self.account.balance)
+                self.account.balance = round(base_bal + amount_float, 2)
                 self._recalculate_account_metrics()
+                self._notify_balance_change(user_id or self._active_user_id, self.account.balance)
                 res = self.account
 
         if self.emit:
@@ -216,20 +281,44 @@ class OrderEngine:
         type_clean = order_type.upper()
         sym_clean = symbol.upper()
 
-        exec_price = current_market_price if current_market_price > 0 else self._latest_prices.get(sym_clean, price)
-        pip_size = get_pip_size(sym_clean, exec_price)
+        with self._lock:
+            if not is_demo and user_id and user_id != "local_default":
+                self._active_user_id = user_id
+            exec_price = current_market_price if current_market_price > 0 else self._latest_prices.get(sym_clean, price)
+            pip_size = get_pip_size(sym_clean, exec_price)
 
-        clean_sl = _resolve_target_price(stop_loss, exec_price, pip_size, side_clean, is_take_profit=False)
-        clean_tp = _resolve_target_price(take_profit, exec_price, pip_size, side_clean, is_take_profit=True)
+            clean_sl = _resolve_target_price(stop_loss, exec_price, pip_size, side_clean, is_take_profit=False)
+            clean_tp = _resolve_target_price(take_profit, exec_price, pip_size, side_clean, is_take_profit=True)
 
-        exec_timestamp = timestamp if timestamp > 0 else (self._current_replay_timestamp if self._current_replay_timestamp > 0 else time.time())
-        eff_leverage = leverage if (leverage is not None and leverage > 0) else get_default_leverage(sym_clean)
-        req_margin = calculate_required_margin(sym_clean, quantity, exec_price if exec_price > 0 else price, eff_leverage)
+            exec_timestamp = timestamp if timestamp > 0 else (self._current_replay_timestamp if self._current_replay_timestamp > 0 else time.time())
+            eff_leverage = leverage if (leverage is not None and leverage > 0) else get_default_leverage(sym_clean)
+            req_margin = calculate_required_margin(sym_clean, quantity, exec_price if exec_price > 0 else price, eff_leverage)
 
-        target_account = self._demo_account if is_demo else self.account
+            self._recalculate_account_metrics()
+            target_account = self._demo_account if is_demo else self.account
 
-        # Pre-trade margin check if explicitly requested
-        if enforce_margin and target_account.free_margin < req_margin:
+            # Reject orders on depleted/bankrupt accounts (ADR 0012) or insufficient margin when enforced
+            is_depleted = target_account.equity <= 0.0
+            insufficient_margin = enforce_margin and target_account.free_margin < req_margin
+            if is_depleted or insufficient_margin:
+                return Order(
+                    order_id=order_id,
+                    symbol=sym_clean,
+                    side=side_clean,
+                    order_type=type_clean,
+                    quantity=quantity,
+                    price=price if type_clean in ("LIMIT", "STOP") else exec_price,
+                    stop_loss=clean_sl,
+                    take_profit=clean_tp,
+                    trailing_stop_pips=trailing_stop_pips,
+                    status="REJECTED",
+                    created_at=exec_timestamp,
+                    user_id=user_id,
+                    is_demo=is_demo,
+                    leverage=eff_leverage,
+                    required_margin=req_margin,
+                )
+
             order = Order(
                 order_id=order_id,
                 symbol=sym_clean,
@@ -240,34 +329,14 @@ class OrderEngine:
                 stop_loss=clean_sl,
                 take_profit=clean_tp,
                 trailing_stop_pips=trailing_stop_pips,
-                status="REJECTED",
+                status="PENDING",
                 created_at=exec_timestamp,
                 user_id=user_id,
                 is_demo=is_demo,
                 leverage=eff_leverage,
                 required_margin=req_margin,
             )
-            return order
 
-        order = Order(
-            order_id=order_id,
-            symbol=sym_clean,
-            side=side_clean,
-            order_type=type_clean,
-            quantity=quantity,
-            price=price if type_clean in ("LIMIT", "STOP") else exec_price,
-            stop_loss=clean_sl,
-            take_profit=clean_tp,
-            trailing_stop_pips=trailing_stop_pips,
-            status="PENDING",
-            created_at=exec_timestamp,
-            user_id=user_id,
-            is_demo=is_demo,
-            leverage=eff_leverage,
-            required_margin=req_margin,
-        )
-
-        with self._lock:
             self.orders[order_id] = order
             if type_clean == "MARKET" and exec_price > 0:
                 self._execute_order(order, exec_price, exec_timestamp)
@@ -358,15 +427,17 @@ class OrderEngine:
         timestamp: float = 0.0,
     ) -> list[dict[str, Any]]:
         """Evaluate pending orders and open positions against replay candle high/low/close prices."""
-        events = []
+        events: list[dict[str, Any]] = []
+        sym_upper = symbol.upper()
+        has_demo_positions = False
         with self._lock:
-            self._latest_prices[symbol.upper()] = close_p
+            self._latest_prices[sym_upper] = close_p
             if timestamp > 0:
                 self._current_replay_timestamp = timestamp
 
             # 1. Process pending limit/stop/market orders
             for order in list(self.orders.values()):
-                if order.symbol != symbol or order.status != "PENDING":
+                if order.symbol.upper() != sym_upper or order.status != "PENDING":
                     continue
                 fill_price = None
                 if order.order_type == "MARKET":
@@ -388,8 +459,10 @@ class OrderEngine:
 
             # 2. Process open positions (SL / TP checks & trailing stop updates)
             for pos in list(self.positions.values()):
-                if pos.symbol != symbol or pos.status != "OPEN":
+                if pos.symbol.upper() != sym_upper or pos.status != "OPEN":
                     continue
+                if pos.is_demo:
+                    has_demo_positions = True
 
                 pos.update_pnl(close_p, high_price=high_p, low_price=low_p)
 
@@ -432,6 +505,7 @@ class OrderEngine:
                 low_p=low_p,
                 timestamp=timestamp,
                 events=events,
+                tick_symbol=sym_upper,
             )
             self._check_force_liquidation(
                 is_demo=True,
@@ -440,20 +514,102 @@ class OrderEngine:
                 low_p=low_p,
                 timestamp=timestamp,
                 events=events,
+                tick_symbol=sym_upper,
             )
 
         if self.emit:
-            self.emit("trading.account", self.get_account_summary(is_demo=False))
-            self.emit("trading.positions", self.get_open_positions(is_demo=False))
-            for ev in events:
-                if ev.get("event") == "position_closed":
-                    self.emit("trading.position_closed", ev.get("trade"))
-                elif ev.get("event") == "order_filled":
-                    self.emit("trading.order_filled", ev.get("order"))
-                elif ev.get("event") == "liquidation":
-                    self.emit("trading.liquidation", ev)
+            self._emit_tick_updates(events, has_demo_positions=has_demo_positions)
 
         return events
+
+    def _emit_tick_updates(self, events: list[dict[str, Any]], *, has_demo_positions: bool = False) -> None:
+        if not self.emit:
+            return
+        self.emit("trading.account", self.get_account_summary(is_demo=False))
+        self.emit("trading.positions", self.get_open_positions(is_demo=False))
+        if has_demo_positions or any(
+            ev.get("is_demo")
+            or (isinstance(ev.get("trade"), dict) and ev["trade"].get("is_demo"))
+            or (isinstance(ev.get("order"), dict) and ev["order"].get("is_demo"))
+            for ev in events
+        ):
+            self.emit("trading.demo_account", self.get_account_summary(is_demo=True))
+            self.emit("trading.demo_positions", self.get_open_positions(is_demo=True))
+        self._emit_trade_events(events)
+
+    def _emit_trade_events(self, events: list[dict[str, Any]]) -> None:
+        if not self.emit:
+            return
+        for ev in events:
+            evt_type = ev.get("event")
+            if evt_type == "position_closed":
+                self.emit("trading.position_closed", ev.get("trade"))
+            elif evt_type == "order_filled":
+                self.emit("trading.order_filled", ev.get("order"))
+            elif evt_type == "liquidation":
+                self.emit("trading.liquidation", ev)
+
+    def force_liquidate(
+        self,
+        is_demo: bool = False,
+        reason: str = "FORCE_LIQUIDATION",
+    ) -> dict[str, Any]:
+        """Force-close all open positions and cancel all pending orders for the target account."""
+        events: list[dict[str, Any]] = []
+        with self._lock:
+            target_account = self._demo_account if is_demo else self.account
+            open_positions = [p for p in self.positions.values() if p.status == "OPEN" and p.is_demo == is_demo]
+            sorted_positions = sorted(open_positions, key=lambda p: p.unrealized_pnl)
+            liquidated_records: list[dict[str, Any]] = []
+            affected_user_id: str | None = None
+
+            for pos in sorted_positions:
+                if not pos.is_demo and pos.user_id and pos.user_id != "local_default":
+                    affected_user_id = pos.user_id
+                close_p = self._latest_prices.get(pos.symbol, pos.current_price)
+                if close_p <= 0:
+                    close_p = pos.current_price if pos.current_price > 0 else pos.entry_price
+                record = self._close_position_internal(pos, close_p, reason="FORCE_LIQUIDATION")
+                liquidated_records.append(record)
+                events.append({
+                    "event": "position_closed",
+                    "reason": "FORCE_LIQUIDATION",
+                    "trade": record,
+                })
+
+            for ord_obj in list(self.orders.values()):
+                if ord_obj.is_demo == is_demo and ord_obj.status == "PENDING":
+                    ord_obj.status = "CANCELLED"
+                    events.append({
+                        "event": "order_cancelled",
+                        "reason": "LIQUIDATION_CANCEL",
+                        "order": ord_obj.to_dict(),
+                    })
+
+            target_account.balance = max(target_account.balance, 0.0)
+            self._recalculate_account_metrics()
+
+            if not is_demo:
+                self._notify_balance_change(affected_user_id or self._active_user_id, target_account.balance)
+
+            liq_event = {
+                "event": "liquidation",
+                "is_demo": is_demo,
+                "reason": reason,
+                "liquidated_positions": liquidated_records,
+                "final_balance": round(target_account.balance, 2),
+                "final_equity": round(target_account.equity, 2),
+                "timestamp": self._current_replay_timestamp or time.time(),
+            }
+            events.append(liq_event)
+
+        if self.emit:
+            self.emit("trading.account", self.get_account_summary(is_demo=is_demo))
+            self.emit("trading.positions", self.get_open_positions(is_demo=is_demo))
+            self.emit("trading.orders", self.get_pending_orders(is_demo=is_demo))
+            self._emit_trade_events(events)
+
+        return liq_event
 
     def _check_force_liquidation(
         self,
@@ -463,6 +619,7 @@ class OrderEngine:
         low_p: float,
         timestamp: float,
         events: list[dict[str, Any]],
+        tick_symbol: str | None = None,
     ) -> None:
         """Check Stop-Out threshold (Margin Level <= 30% or Equity <= 0) and execute liquidation."""
         target_account = self._demo_account if is_demo else self.account
@@ -488,9 +645,15 @@ class OrderEngine:
         liquidated_records = []
 
         for pos in sorted_positions:
-            adverse_price = (low_p if pos.side == "LONG" else high_p) if close_p > 0 else pos.current_price
+            matches_tick = tick_symbol is None or pos.symbol.upper() == tick_symbol.upper()
+            if matches_tick and close_p > 0:
+                adverse_price = low_p if pos.side == "LONG" else high_p
+            else:
+                adverse_price = self._latest_prices.get(pos.symbol.upper(), pos.current_price)
             if adverse_price <= 0:
-                adverse_price = close_p if close_p > 0 else pos.current_price
+                adverse_price = (close_p if (matches_tick and close_p > 0) else pos.current_price)
+            if adverse_price <= 0:
+                adverse_price = pos.entry_price
 
             record = self._close_position_internal(pos, adverse_price, reason="FORCE_LIQUIDATION")
             liquidated_records.append(record)
@@ -521,18 +684,20 @@ class OrderEngine:
             target_account.balance = 0.0
             self._recalculate_account_metrics()
 
+        if not is_demo:
+            affected_uid = next((p.user_id for p in sorted_positions if p.user_id and p.user_id != "local_default"), None)
+            self._notify_balance_change(affected_uid or self._active_user_id, target_account.balance)
+
         liq_event = {
             "event": "liquidation",
             "is_demo": is_demo,
             "reason": "STOP_OUT_30_PERCENT",
             "liquidated_positions": liquidated_records,
-            "final_balance": target_account.balance,
-            "final_equity": target_account.equity,
+            "final_balance": round(target_account.balance, 2),
+            "final_equity": round(target_account.equity, 2),
             "timestamp": timestamp or time.time(),
         }
         events.append(liq_event)
-        if self.emit:
-            self.emit("trading.liquidation", liq_event)
 
     def _execute_order(self, order: Order, fill_price: float, timestamp: float = 0.0) -> None:
         order.status = "FILLED"
@@ -622,6 +787,9 @@ class OrderEngine:
             target_account.balance = 0.0
             self._recalculate_account_metrics()
 
+        if not pos.is_demo:
+            self._notify_balance_change(pos.user_id, target_account.balance)
+
         trade_id = f"{pos.position_id}_partial_{int(time.time()*1000)}" if is_partial else pos.position_id
 
         if pos.is_demo:
@@ -702,7 +870,22 @@ class OrderEngine:
             return self.journal.get_trades(limit=limit, user_id=user_id)
 
     def get_account_summary(self, is_demo: bool = False) -> dict[str, Any]:
+        liq_events: list[dict[str, Any]] = []
         with self._lock:
             self._recalculate_account_metrics()
             target_account = self._demo_account if is_demo else self.account
-            return target_account.to_dict()
+            open_positions = [p for p in self.positions.values() if p.status == "OPEN" and p.is_demo == is_demo]
+            if open_positions and target_account.equity <= 0.0:
+                self._check_force_liquidation(
+                    is_demo=is_demo,
+                    close_p=0.0,
+                    high_p=0.0,
+                    low_p=0.0,
+                    timestamp=self._current_replay_timestamp,
+                    events=liq_events,
+                )
+            summary = target_account.to_dict()
+
+        if liq_events and self.emit:
+            self._emit_trade_events(liq_events)
+        return summary

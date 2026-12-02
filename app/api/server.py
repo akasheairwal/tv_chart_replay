@@ -185,6 +185,7 @@ async def auth_register(request: Request):
             password=password,
             initial_balance=initial_balance,
         )
+        ctx.order_engine.reset_account(user.balance, user_id=user.id, is_demo=False)
         return {"ok": True, "data": {"user": user.to_dict(), "token": session.token}}
     except ValueError as exc:
         return Response(
@@ -207,6 +208,7 @@ async def auth_login(request: Request):
 
     try:
         user, session = ctx.auth_service.login(login=login, password=password)
+        ctx.order_engine.sync_user_balance(user.id, user.balance, force=True)
         return {"ok": True, "data": {"user": user.to_dict(), "token": session.token}}
     except ValueError as exc:
         return Response(
@@ -302,9 +304,10 @@ async def auth_add_balance(request: Request):
             media_type="application/json",
         )
     note = str(body.get("note", ""))
-    new_bal = ctx.auth_service.add_balance(user.id, amount)
-    ctx.order_engine.add_balance(amount, user_id=user.id, is_demo=False, note=note)
-    return {"ok": True, "data": {"balance": new_bal}}
+    ctx.order_engine.sync_user_balance(user.id, user.balance, force=False)
+    summary = ctx.order_engine.add_balance(amount, user_id=user.id, is_demo=False, note=note)
+    ctx.user_repo.update_balance(user.id, summary.balance)
+    return {"ok": True, "data": {"balance": summary.balance}}
 
 
 @app.post("/api/{command}")
@@ -349,11 +352,26 @@ async def dispatch_command(command: str, request: Request):
         except (json.JSONDecodeError, ValueError):
             pass
 
-    elif command in ("getAccountSummary", "getTradeJournal", "getOpenPositions", "getPendingOrders", "resetAccount", "addAccountBalance"):
+    elif command in (
+        "getAccountSummary",
+        "getTradeJournal",
+        "getOpenPositions",
+        "getPendingOrders",
+        "resetAccount",
+        "addAccountBalance",
+        "forceLiquidate",
+        "authAddBalance",
+        "authResetAccount",
+        "authGetMe",
+        "authGetUserStats",
+    ):
         try:
             data = json.loads(body_str) if (body_str and body_str.startswith("{")) else {}
             user = get_current_user(request)
-            if user is not None:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header and not data.get("token"):
+                data["token"] = auth_header
+            if user is not None and not data.get("is_demo", False):
                 data["user_id"] = user.id
             body_str = json.dumps(data)
         except Exception:

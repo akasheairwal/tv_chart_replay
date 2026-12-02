@@ -8,6 +8,7 @@ import type { AuthStateManager } from '../auth/auth-state';
 import type { PaperTradingModeDialog } from './paper-trading-mode-dialog';
 import type { AuthModal } from './auth-modal';
 import type { OrderDefinition } from '../trading/trading-types';
+import { getSymbolContractDetails } from '../trading/risk-calculator';
 import { getIcon } from './icons';
 
 export class QuickTradeOverlay {
@@ -59,9 +60,9 @@ export class QuickTradeOverlay {
   }
 
   private updatePrices(): void {
+    const { pipSize } = getSymbolContractDetails(this.currentSymbol, this.currentPrice);
     const isJpy = this.currentSymbol.includes('JPY');
-    const isCrypto = this.currentPrice > 1000;
-    const pipSize = isCrypto ? 1.0 : isJpy ? 0.01 : 0.0001;
+    const isCrypto = pipSize >= 1.0 || (pipSize === 0.01 && !isJpy);
     const halfSpread = (this.spreadPips * pipSize) / 2;
 
     const bid = Math.max(0, this.currentPrice - halfSpread);
@@ -188,16 +189,28 @@ export class QuickTradeOverlay {
     const qty = this.quantity;
     const basePrice = this.currentPrice;
 
-    const payload: OrderDefinition & { is_demo?: boolean } = {
+    const payload: OrderDefinition & { is_demo?: boolean; token?: string } = {
       symbol: this.currentSymbol,
       side,
       order_type: 'MARKET',
       quantity: qty,
       current_market_price: basePrice,
       is_demo: isDemo,
+      token: this.authState?.getToken() || undefined,
     };
 
     if (this.bridge) {
+      const promptAuth = () => {
+        if (this.authModal) {
+          this.authModal.show({
+            initialTab: 'login',
+            bannerMessage: 'An account is required to save trade history.',
+            onSuccess: () => {
+              void this.executeOrderWithDemo(side, false);
+            },
+          });
+        }
+      };
       try {
         const res = await this.bridge.callJson<{ ok: boolean; data?: OrderDefinition; error?: string }>(
           'placeOrder',
@@ -207,19 +220,20 @@ export class QuickTradeOverlay {
           if (this.onOrderPlaced) this.onOrderPlaced(res.data);
           return;
         } else if (res.error === 'AUTHENTICATION_REQUIRED') {
-          if (this.authModal) {
-            this.authModal.show({
-              initialTab: 'login',
-              bannerMessage: 'An account is required to save trade history.',
-              onSuccess: () => {
-                void this.executeOrderWithDemo(side, false);
-              },
-            });
-            return;
-          }
+          promptAuth();
+          return;
+        } else if (this.bridge.connected) {
+          return;
         }
-      } catch {
-        /* fallback to browser mode */
+      } catch (err) {
+        if (String(err).includes('AUTHENTICATION_REQUIRED')) {
+          promptAuth();
+          return;
+        }
+        if (this.bridge.connected) {
+          return;
+        }
+        /* fallback to browser mode only when bridge is disconnected */
       }
     }
 

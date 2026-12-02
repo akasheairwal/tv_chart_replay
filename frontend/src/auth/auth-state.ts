@@ -54,12 +54,16 @@ export class AuthStateManager {
       // Attempt validating token with backend
       try {
         if (this.bridge) {
-          const res = await this.bridge.callJson<{ ok: boolean; data?: UserProfile }>(
-            'authGetMe',
-            { token: savedToken },
-          );
-          if (res.ok && res.data) {
-            this.currentUser = res.data;
+          const res = await this.bridge.callJson<{
+            ok: boolean;
+            data?: UserProfile | { user?: UserProfile };
+          }>('authGetMe', { token: savedToken });
+          const restoredUser =
+            res.data && 'user' in res.data && res.data.user
+              ? res.data.user
+              : (res.data as UserProfile | undefined);
+          if (res.ok && restoredUser && restoredUser.id) {
+            this.currentUser = restoredUser;
             this.currentMode = 'authenticated';
             this.notify();
             return;

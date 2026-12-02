@@ -41,6 +41,9 @@ export interface PositionDefinition {
   status: 'OPEN' | 'CLOSED';
   leverage?: number;
   required_margin?: number;
+  liquidation_price?: number;
+  bankruptcy_price?: number;
+  is_demo?: boolean;
 }
 
 export interface AccountSummary {
@@ -55,6 +58,7 @@ export interface AccountSummary {
   winning_trades: number;
   losing_trades: number;
   win_rate: number;
+  open_positions?: number;
 }
 
 export interface TradeRecord {

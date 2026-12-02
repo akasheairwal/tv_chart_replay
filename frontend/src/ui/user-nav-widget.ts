@@ -197,10 +197,11 @@ export class UserNavWidget {
     if (!confirmed) return;
 
     try {
+      const token = this.authState.getToken();
       if (this.bridge) {
         const res = await this.bridge.callJson<{ ok: boolean; data?: { balance: number } }>(
           'authResetAccount',
-          { initial_balance: 10000.0 },
+          { initial_balance: 10000.0, token: token || undefined },
         );
         if (res.ok && res.data) {
           this.authState.updateUser({ balance: res.data.balance });
@@ -210,7 +211,6 @@ export class UserNavWidget {
       }
 
       // Cloud API fallback
-      const token = this.authState.getToken();
       const r = await fetch('/api/auth/reset-account', {
         method: 'POST',
         headers: {
@@ -241,16 +241,16 @@ export class UserNavWidget {
     };
 
     try {
+      const token = this.authState.getToken();
       if (this.bridge) {
         const res = await this.bridge.callJson<{ ok: boolean; data?: typeof stats }>(
           'authGetUserStats',
-          {},
+          { token: token || undefined },
         );
         if (res.ok && res.data) {
           stats = res.data;
         }
       } else {
-        const token = this.authState.getToken();
         const r = await fetch('/api/auth/stats', {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         });
